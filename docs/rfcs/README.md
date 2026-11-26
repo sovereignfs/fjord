@@ -16,3 +16,4 @@ kept in step with the table below.
 | [0002](0002-kinds-second-pass.md) | Kinds, second pass: one kind of Doc, addresses, adoption | Implemented |
 | [0003](0003-vault-encryption-lifecycle.md) | Encrypting and decrypting a vault | Implemented |
 | [0004](0004-site-media-library.md) | A media library for sites | Implemented |
+| [0005](0005-repository-encryption-on-the-suite-model.md) | One repository, one key: encryption on the suite's model | Accepted |
