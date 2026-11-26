@@ -184,6 +184,34 @@ A site's images as a library: browsed, uploaded (resized in the browser), delete
 
 Order: P18 (a spike; if an engine cannot serve images from its vault, the owner decides before P19), P19, P20, then 3j.1 to 3j.5.
 
+## Phase 5 — one repository, one key
+
+Planned on 2026-11-27. Vaults go: the repository is the unit of encryption (format version 2), each person has one age key kept on the server wrapped under the suite's app key (core's key release, or Fjord's own app vault), and what the server stores of people's work (drafts, comments, share records, repositories kept here) is encrypted in the browser. The design is [RFC 0005](../../docs/rfcs/0005-repository-encryption-on-the-suite-model.md), the tasks are in [`web-5.md`](../../docs/epics/web-5.md), and the order is [workstream 0004](../../docs/workstreams/0004-one-repository-one-key.md). It comes before phase 4.
+
+| #                                                                                    | Task                                             | Status     |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------ | ---------- |
+| [P21](../../docs/epics/web-5.md#p21-spec-fixtures-and-verify-format-version-2)       | Spec, fixtures and `verify`: format version 2    | 📋 Planned |
+| [P22](../../docs/epics/web-5.md#p22-fjord-core-writing-a-version-2-repository)       | `fjord-core`: writing a version 2 repository     | 📋 Planned |
+| [P23](../../docs/epics/web-5.md#p23-fjord-core-the-migration-plan)                   | `fjord-core`: the migration plan                 | 📋 Planned |
+| [P24](../../docs/epics/web-5.md#p24-cli-one-repository-one-key)                      | CLI: one repository, one key                     | 📋 Planned |
+| [P25](../../docs/epics/web-5.md#p25-cli-fjord-migrate)                               | CLI: `fjord migrate`                             | 📋 Planned |
+| [P26](../../docs/epics/web-5.md#p26-fjord-wasm-version-2-and-the-migration-plan)     | `fjord-wasm`: version 2 and the migration plan   | 📋 Planned |
+| [5a.1](../../docs/epics/web-5.md#5a1-sign-in-on-sovereignfsauth)                     | Sign-in on `@sovereignfs/auth`                   | 📋 Planned |
+| [5a.2](../../docs/epics/web-5.md#5a2-fjords-own-app-vault-for-accounts-with-no-core) | Fjord's own app vault, for accounts with no core | 📋 Planned |
+| [5a.3](../../docs/epics/web-5.md#5a3-key-release-from-core)                          | Key release from core                            | 📋 Planned |
+| [5a.4](../../docs/epics/web-5.md#5a4-the-age-key-on-the-server)                      | The age key on the server                        | 📋 Planned |
+| [5b.1](../../docs/epics/web-5.md#5b1-browsing-a-repository-with-no-vaults)           | Browsing a repository with no vaults             | 📋 Planned |
+| [5b.2](../../docs/epics/web-5.md#5b2-writing-in-an-encrypted-repository)             | Writing in an encrypted repository               | 📋 Planned |
+| [5b.3](../../docs/epics/web-5.md#5b3-moving-a-version-1-repository)                  | Moving a version 1 repository                    | 📋 Planned |
+| [5c.1](../../docs/epics/web-5.md#5c1-drafts-encrypted-at-rest)                       | Drafts encrypted at rest                         | 📋 Planned |
+| [5c.2](../../docs/epics/web-5.md#5c2-comments-encrypted-the-key-in-the-link)         | Comments encrypted, the key in the link          | 📋 Planned |
+| [5c.3](../../docs/epics/web-5.md#5c3-share-and-sealed-link-records)                  | Share and sealed-link records                    | 📋 Planned |
+| [5c.4](../../docs/epics/web-5.md#5c4-repositories-on-this-server-always-encrypted)   | Repositories on this server, always encrypted    | 📋 Planned |
+| [5d.1](../../docs/epics/web-5.md#5d1-security-review-of-the-two-layers)              | Security review of the two layers                | 📋 Planned |
+| [5d.2](../../docs/epics/web-5.md#5d2-the-other-clients-designs-and-the-suites-words) | The other clients' designs and the suite's words | 📋 Planned |
+
+Order: P21–P26 (the format and the CLI first), then 5a (5a.1 before everything else in the web), 5b, 5c, 5d. Every web task needs P26; 5b.3 needs 5a.4.
+
 ## Phase 4 — collaborative editing
 
 In outline.

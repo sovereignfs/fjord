@@ -1,0 +1,331 @@
+# Fjord Web — 5 — One repository, one key
+
+The detail of the tasks in this part of [`clients/web/ROADMAP.md`](../../clients/web/ROADMAP.md#phase-5--one-repository-one-key), and of the prerequisites
+in `fjord-core`, the CLI and `fjord-wasm` they need. The design is [RFC 0005](../rfcs/0005-repository-encryption-on-the-suite-model.md), with the owner's
+nine decisions of 2026-11-27; the order of work, leg by leg, is [workstream 0004](../workstreams/0004-one-repository-one-key.md).
+
+**Status:** planned on 2026-11-27; nothing built.
+
+## What the phase promises, and what it does not
+
+- **The repository is the unit.** No vaults: `fjord.json` (format version 2) says whether a repository is encrypted, to whose key, and where a kind's
+  content lives. A drive is plaintext unless its owner turns encryption on, a journal is encrypted unless its owner chooses plaintext, a site is never
+  encrypted. Version 1 repositories are moved by `fjord migrate` or the web client's prompt.
+- **One age key per person**, kept on the server wrapped under the suite's app key (core's key release, or Fjord's own app vault), unlocked by signing
+  in, recovered by the suite's kit (and escrow, where a core's owner turned it on, which is said), exportable as an ordinary age key file.
+- **What Fjord's server stores, it cannot read when it is copied:** the age key, drafts, comments and share records are encrypted in the browser;
+  repositories kept on the server are always age-encrypted.
+- **Not in it:** protection from whoever runs the server, which serves the page's code (the CLI is the answer, as in phase 2); encrypted repositories
+  that several people read; the browser talking to the git host; a plaintext repository the server does not read while it works on it. **Not yet
+  audited:** every page and document that describes it says so.
+
+| # | Task |
+| --- | --- |
+| P21 | Spec, fixtures and `verify`: format version 2 |
+| P22 | `fjord-core`: writing a version 2 repository |
+| P23 | `fjord-core`: the migration plan |
+| P24 | CLI: one repository, one key |
+| P25 | CLI: `fjord migrate` |
+| P26 | `fjord-wasm`: version 2 and the migration plan |
+| 5a.1 | Sign-in on `@sovereignfs/auth` |
+| 5a.2 | Fjord's own app vault, for accounts with no core |
+| 5a.3 | Key release from core |
+| 5a.4 | The age key on the server |
+| 5b.1 | Browsing a repository with no vaults |
+| 5b.2 | Writing in an encrypted repository |
+| 5b.3 | Moving a version 1 repository |
+| 5c.1 | Drafts encrypted at rest |
+| 5c.2 | Comments encrypted, the key in the link |
+| 5c.3 | Share and sealed-link records |
+| 5c.4 | Repositories on this server, always encrypted |
+| 5d.1 | Security review of the two layers |
+| 5d.2 | The other clients' designs and the suite's words |
+
+## Prerequisites in fjord
+
+### P21 Spec, fixtures and `verify`: format version 2
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §2, Gaps and changes (Spec, Diagnostics, `schema/`, fixtures)
+
+The spec becomes version 2 in this task, with the code that reads it (the spec changes with its code, `docs/rfcs/README.md`): §2.3 and §4 withdrawn;
+§3 gains `encryption` (one inline `recipient`, `suffix`, `container`, `armor`, `fileNaming`) and `content`; §3.1's table by kind (drive off, journal on
+with an explicit plaintext choice, ssg `null`); §6.2 one recipient; §6.5 the guard at the root, re-permitting `*.age`, `fjord.json`, `.gitignore`,
+`.gitattributes` and a root `README.md`; §6.6 and §6.7 per repository; §7 per repository; §10's levels without vaults; §10.1 a version 1 repository is
+read and offered migration; §11 the two layers and what each covers, and §11.2 without "the number of devices". `fjord-core` parses version 2 and
+reports on it: `manifest.rs`, discovery (a repository is `fjord.json`, nothing more), `verify.rs`. The retired codes (`E106`, `E108`, `E111`,
+`E202`, `E204`, `E207`, `W601`) join the explained gaps beside `E107`, `E205`, `W603`; new codes for a malformed `encryption`, a payload written to
+more than the one recipient, a `content` that is missing or leaves the root, and a version 1 repository; each with a fixture under
+`tests/fixtures/broken/`. `tests/fixtures/conforming/` is rebuilt as version 2 (one plaintext drive, one encrypted journal, one site with `content`),
+and a `tests/fixtures/v1/` set kept for P23. The `verify --json` schema loses its vault parts. AGENTS.md's invariant 1 and its out-of-scope line
+("any cryptography other than unmodified age" → "in a repository") are reworded in the same change.
+
+**Decides, and records in RFC 0005:** whether a reader accepts a payload with several age stanzas (the RFC proposes: read, never write).
+
+**Accepts when:** every fixture under `conforming/` emits nothing and each under `broken/` exactly its code; `readme_diagnostics.rs` passes with the
+retired codes explained; the `verify --json` output validates against the schema; `verify` mutates nothing; the pure subset builds for
+`wasm32-unknown-unknown`; RFC 0005 says which sections P21 implemented.
+
+### P22 `fjord-core`: writing a version 2 repository
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §2, §6
+
+Everything that writes, per repository: `scaffold` (a drive, a journal, a site, each with its default encryption), `adopt` (a site's `content` from its
+engine, as P16 detected it), the checkout and its record (one per repository), conversion (RFC 0003's rules per repository; a site refuses), the merge
+of §9.1 with one recipient, `listing.rs` and `journal.rs` and `site.rs` without a vault. `vault.rs` and the per-vault planners go. A writer encrypts to
+exactly `encryption.recipient`, and refuses an identity whose public key is not it.
+
+**Accepts when:** every plan, applied, verifies clean as version 2; the checkout tests of §6.6 pass per repository (nothing written before every file
+decrypts, publishing refused during it, nothing destroyed on a changed payload); a merge of divergent edits to one encrypted Doc round-trips; the
+pure subset still builds for `wasm32-unknown-unknown`.
+
+### P23 `fjord-core`: the migration plan
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §8
+
+`migrate.rs`, in the pure subset: given a version 1 listing and its manifests, a plan. One vault (any kind): its manifest folded into `fjord.json`
+(`encryption`, `fileNaming`, `content` = its path), its guard to the root, its recipients file removed, every payload re-encrypted to the one key when
+the vault listed more than one recipient (the plan says which; the caller decrypts and encrypts). Several vaults, or plaintext files outside the one
+vault: no plan in place, but a proposed split (which vault becomes which repository) that the caller shows and runs only on confirmation. Doc ids are
+untouched. A repository in a checkout is refused.
+
+**Accepts when:** every fixture under `tests/fixtures/v1/` gets the plan the test expects; a plan, applied, leaves a version 2 repository that verifies
+clean and in which every file decrypts with the one identity to the bytes it had; nothing in the plan deletes a file whose contents are not written
+elsewhere first.
+
+### P24 CLI: one repository, one key
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §6
+
+`fjord init --kind … --encrypt | --no-encrypt` (journal encrypted by default, drive plaintext, site refuses `--encrypt`), with `--identity <file>`
+or a new identity written outside the repository with today's warning. `encrypt` and `decrypt` act on the repository (the checkout; `--permanent` the
+conversion). `key new | show | replace` for the one identity (`replace` re-encrypts every file to a new key, commits, and says that history still
+opens with the old one). `export <dir>` and `import <dir>` of the repository. Removed: `vault`, `rekey`, `key add | list | remove`, the vault
+arguments, `init --adopt --encrypt-existing`'s vault form (it applies to the repository). The README is the command reference
+(`readme_commands.rs`), and its "Changed since" section says what went. The identity still arrives as a path or on stdin (invariant 2).
+
+**Accepts when:** `fjord init x && cd x && fjord verify` exits 0 for each kind and each choice; the cross-validation with the reference `age` binary
+passes both ways with the one recipient; `readme_commands.rs` passes; a removed command exits 2 with a message naming what replaced it.
+
+### P25 CLI: `fjord migrate`
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §8
+
+`fjord migrate` applies P23's plan, after showing it, in one commit, refusing during a checkout; it asks for the identity when payloads must be
+re-encrypted, and confirms each payload opens before the old one goes (§6.6 (8)). With several vaults it prints the proposed split and runs it only with
+`--split`, each vault becoming a repository in a directory the person names, its history left in the original. `--json` reports the plan.
+
+**Accepts when:** each `v1/` fixture, copied and migrated, verifies clean as version 2, and every file decrypts with the one identity; an interrupted
+migration leaves the repository either version 1 or version 2, never a mixture; the owner has migrated their own repositories with it (the leg's gate).
+
+### P26 `fjord-wasm`: version 2 and the migration plan
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §2, §8
+
+The module's API without vaults (discovery from a listing, manifests, the guard, the plans of P22) and P23's plan, for the web client. Its README
+changes with it.
+
+**Accepts when:** the module agrees with the CLI on every fixture, version 1 and 2 (the web's tests hold it to that); the plan for each `v1/` fixture
+equals the CLI's.
+
+## 5a — Keys
+
+### 5a.1 Sign-in on `@sovereignfs/auth`
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §3 (the prerequisite gap); Shopper's [ADR 0001](https://github.com/sovereignfs/shopper/blob/develop/docs/adrs/0001-sign-in-on-sovereignfs-auth.md); `sovereign/docs/specs/auth.md`
+
+Fjord Web's sign-in moves from better-auth configured by hand onto `@sovereignfs/auth`, as Shopper's did: the package's flows (the sign-in value
+derived in the browser, never a password; passkeys and the second step; core as a way in by `sub`), its account tables (better-auth's moved by the
+migration the package checks and records, on both dialects), and the session's key secret at `/api/auth/sv/key-secret`. A local password account
+moves once at its next sign-in (the page sends the old password and the derived value together; the one time a password reaches the server again).
+DESIGN §6 and the CLAUDE.md rules on sign-in are rewritten for it.
+
+**Accepts when:** every sign-in test still passes over real requests on all three database legs, each security behaviour (origin check, lockout,
+sessions ended on a reset, the first-account rule) seen to fail with it switched off; no request carries a password after the move; a local account,
+a core account and a linked one each sign in; `/api/auth/sv/key-secret` answers only the session's own pages and is gone with the session.
+
+### 5a.2 Fjord's own app vault, for accounts with no core
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §3; sdk §9.5
+
+`AppVault` on Fjord's database (`vaultMigrations`, recorded apart from Fjord's own), `vaultRoute` at `/api/auth/vault`, `localVault` in the page:
+keys set up at the first sign-in, the recovery kit shown once (`RecoveryKit` from `@sovereignfs/ui`) and confirmed, unlocking with the kit after a
+forgotten password, a password change through `prepareChange` and `finishChange`. A passkey sign-in asks for the password once per browser session to
+unlock, and says why. `src/keys/` gains one interface over both sources (`open`, `unlock`, `forget`), as Shopper's. The account's vault rows are
+deleted with the account (`people.ts`).
+
+**Accepts when:** a new local account sets up, signs out and in on another browser, and opens; the kit opens after a reset; nothing the vault route
+stores or answers opens without the person's secret (a test reads every row); the route refuses another origin and a request naming another `sub`.
+
+### 5a.3 Key release from core
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §3; sdk §9.3; Sovereign RFC 0005 §4
+
+`sovereign.manifest.json` gains `"encryption": { "return": "/keys/return" }` (and the `keys` scope with it); `appKeys` with
+`secretPath: '/api/auth/sv/key-secret'`; the return page calls `receive()`. Locked, a page shows `LockedState` with `unlock()`. A local account linked
+to core uses core's key once linked, and linking moves the vault's records (sdk §9.5).
+
+**Accepts when:** against the fake Sovereign, a release round-trips and every refusal of sdk §9.3 is tested (another `state`, another `sub`, an old
+answer, a changed signing key); the manifest passes its schema test; a session ended by back-channel logout leaves nothing in the browser that opens.
+
+### 5a.4 The age key on the server
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §3, Security considerations (escrow, decision 9)
+
+A table `age_identity` (both dialects: `account_id`, `recipient`, `wrapped`, `created_at`, `replaced_at`), holding the identity wrapped by the app key
+(AES-256-GCM, associated data binding `sub`, purpose and recipient). The identity is made in the browser at the first moment one is needed, opened
+from here, and never sent in the clear. *Settings › Your key*: export as an `AGE-SECRET-KEY-1…` file after the password again, import one the CLI
+made, replace it (P24's `key replace` in the browser). The IndexedDB identity of phase 2 (`src/keys/store.ts`) is moved once: the old passphrase
+typed, the identity wrapped and stored, IndexedDB cleared; the scrypt store, its idle lock and second passphrase go. Before a person's first
+encrypted repository, on an instance whose core has escrow on, the page says that the core's owner can open their encrypted repositories. Deleted
+with the account.
+
+**Accepts when:** the server never receives an identity in the clear (a test searches every request and row for the key's bytes, in plain, base64
+and hex); a row moved to another account or purpose does not open; export and import round-trip with the CLI's `fjord decrypt`; the IndexedDB move
+works once and leaves nothing behind; the escrow sentence is shown exactly when escrow is on.
+
+## 5b — Repositories with no vaults
+
+### 5b.1 Browsing a repository with no vaults
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §7; DESIGN §8
+
+The repository is its listing: no vault level in `kinds/`, `browse/` or the addresses (`/repo/<repo>/v/<vault>/…` redirects to its place, or
+retires). _Create a new vault_ and the default vault (`account_default`'s vault part) go; _Encrypt this repository…_ and _Make this repository
+plaintext…_ are repository settings, refused for a site. Creating a repository offers each kind's default (a journal's plaintext choice with its
+warning). An encrypted repository's root `README.md` is shown as plaintext, with a note that anyone who reads the repository reads it. Setup of an
+existing repository writes `fjord.json` (and the guard, if encrypted) only. A version 1 repository is read and shows 5b.3's offer.
+
+**Accepts when:** every kind opens as version 2 from the format module's answer; no address names a vault; an old address leads to the same file or
+says it is gone; DESIGN §8 says *as built*.
+
+### 5b.2 Writing in an encrypted repository
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §2, §7; web-2.md 2b.2–2b.5
+
+Create, open, edit, rename, move, delete and put back in an encrypted repository with the person's one key: every payload to exactly
+`encryption.recipient`, and a repository whose recipient is not the person's own key is read-only with the reason. 2b.6 (moving between vaults) goes;
+moving a file between repositories of different encryption is a copy with the warning 2b.6 gave. Put back keeps the phase 2 finding 1 rule per
+repository (an encrypted repository takes only payloads).
+
+**Accepts when:** the phase 2 hostile-API tests pass rewritten per repository (nothing plaintext written into an encrypted repository by any route,
+the guard and `fjord.json` not deleted or moved by a call); a file made here decrypts with the CLI and the exported key.
+
+### 5b.3 Moving a version 1 repository
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §8
+
+The offer on a version 1 repository: the plan from P26, shown file by file; payloads re-encrypted in the browser to the person's one key when the vault
+had several recipients (opening each with the old IndexedDB identity, or an imported one); one commit, never forced. Several vaults: the proposed split,
+run only on confirmation, each into a new repository the person connects or makes here.
+
+**Accepts when:** each `v1/` fixture, on `MemoryProvider` and the git-backed fake, migrates to what the CLI's `fjord migrate` makes; an interruption
+leaves version 1 or version 2, never a mixture; nothing is offered for a repository the token cannot write.
+
+## 5c — What the server stores
+
+### 5c.1 Drafts encrypted at rest
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §5 (decision 7); DESIGN §11
+
+A plaintext repository's draft is encrypted in the browser (`encryptContent` under a document key wrapped by the app key) before it is saved;
+an encrypted repository's draft stays age bytes. A version is made by the browser (or, for a plaintext repository, the browser sends the plaintext for
+that one commit); idle versions (1b.13) are made when one of the person's pages is open or at their next visit, never by the worker alone, which
+keeps only jobs that need no content. A guest editing through a link (1c) encrypts under the key the link carries (5c.2).
+
+**Accepts when:** a test writes a draft carrying a random marker and finds it nowhere in the database, in plain, base64 or hex; an idle draft is
+committed at the next visit and not lost; DESIGN §11 says what changed.
+
+### 5c.2 Comments encrypted, the key in the link
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §5 (decision 8); DESIGN §13
+
+Each document's comments are encrypted under a comment key: the owner holds it wrapped by the app key, an account it is shared with by `share()`
+where a core serves their keys, and a share link carries it after `#` (as Shopper's), so an anonymous commenter's browser encrypts and reads and the
+server never has it. A link's fragment is read and removed from the address at once. Revoking a link makes a new key for later comments. The live
+stream says only that comments changed; a notification or mail says who commented on which document, never what. Anchors' quotes are encrypted with
+the text.
+
+**Accepts when:** the marker test finds no comment text, quote or name of a file in any row; a link without the fragment opens nothing; the limits of
+1d.4 still hold; a revoked link's holder cannot read a comment made after.
+
+### 5c.3 Share and sealed-link records
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §4, §5
+
+What the server keeps of a share that it does not need to read is encrypted: a sealed copy's title and the share's labels. Sealed links (2c.1) with
+the key in the fragment move onto the SDK's document key and `encryptContent`; the password form moves only if the SDK exposes a password KDF, and
+otherwise stays on age's scrypt (the task records which). A **public** published page stays readable, and its panel says so.
+
+**Accepts when:** a sealed copy made before still opens; a new one opens in another browser with the link alone; the marker test finds nothing of it.
+
+### 5c.4 Repositories on this server, always encrypted
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §5 (decision 6); DESIGN §7a
+
+A repository kept on the server is made as an encrypted drive or journal (version 2, the person's key), so the server holds only age bytes and moves
+them to git as it does now. Making a plaintext one is no longer offered. An existing plaintext one is offered encryption in the browser (5b.1's
+conversion) or a move to git as it is; nothing is changed without the person's choice.
+
+**Accepts when:** `LocalProvider` refuses a plaintext content file in a repository kept here; the move to git still checks every blob id; the marker
+test finds no file's text in `local_blob`.
+
+## 5d — Review
+
+### 5d.1 Security review of the two layers
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005, Security considerations; `sovereign/docs/encrypting-an-app.md`
+
+As phase 2's review: what is promised (safe from someone who reads the server, its disk or its backups, and from anyone who reads an encrypted
+repository; not from whoever runs the server), tried against the running app; each promise a test seen to fail with the protection off; the marker
+test of `encrypting-an-app.md` over every table and stored file. `docs/security-review-phase-5.md`, `clients/web/docs/encryption.md` in the suite's
+words with "Not yet audited", the operators' note on escrow, and DESIGN §15 rewritten.
+
+**Accepts when:** every row of the review's table is a test or a stated exception; the marker test passes; nothing says the operator "cannot" read.
+
+### 5d.2 The other clients' designs and the suite's words
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005, Gaps and changes (Mobile, MCP, Docs)
+
+`clients/mobile/DESIGN.md` and `clients/mcp/DESIGN.md` without vaults, and with the key model open as RFC 0005 leaves it (the exported identity file
+until the SDK has a release for a native client); their epics' tasks that name vaults rewritten. The repository's README, ROADMAP and RFC 0002/0003
+("superseded in part by RFC 0005") say what is now true; RFC 0005's status says it is implemented.
+
+**Accepts when:** `grep -ri vault` over the docs finds only history (changelogs, implemented RFCs, security reviews) and the format's migration text.
