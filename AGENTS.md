@@ -134,16 +134,17 @@ depends on `fjord-core`; it does not belong here.
 
 Breaking any of these is a release blocker, not a refactor.
 
-1. **Never write plaintext into an encrypted vault, except through a
-   checkout.** Not temporarily, not as a dotfile, not "just to stage it".
-   Decrypted content lives in a tempdir outside the repository or in memory.
-   The single exception is spec §6.6: `fjord decrypt <vault>` at the user's
-   explicit request, recorded under `.fjord/local/`, with every command that
-   commits refusing until `fjord encrypt <vault>` ends it. §6.6 also lets a
-   checkout begin when an existing plaintext directory is made an encrypted
-   vault (`fjord init --adopt --encrypt-existing`, RFC 0002), under the same
-   record and the same refusals. Nothing else may write a decrypted file into
-   a vault, and `fjord decrypt <file> --out` into one stays refused.
+1. **Never write plaintext into an encrypted repository (in version 1, an
+   encrypted vault), except through a checkout.** Not temporarily, not as a
+   dotfile, not "just to stage it". Decrypted content lives in a tempdir
+   outside the repository or in memory. The single exception is spec §6.6
+   (version 1: Appendix A.6): `fjord decrypt <vault>` at the user's explicit
+   request, recorded under `.fjord/local/`, with every command that commits
+   refusing until `fjord encrypt <vault>` ends it. §6.6 also lets a checkout
+   begin when an existing plaintext directory is made encrypted (`fjord init
+   --adopt --encrypt-existing`, RFC 0002), under the same record and the same
+   refusals. Nothing else may write a decrypted file into a repository or vault
+   that is encrypted, and `fjord decrypt <file> --out` into one stays refused.
 2. **Never put a secret in `argv` or an environment variable the tool
    prints.** Identities arrive as a file path or on stdin. `ps` output and
    shell history are public.
@@ -357,9 +358,13 @@ Release builds use `cargo-dist`; Linux targets are musl for static linking.
 
 Not in v1, and not to be added speculatively because they seem easy:
 
-- Sharing, publishing, trash, non-Git storage, nested vaults. Spec §12.
+- Sharing, publishing, trash, non-Git storage, a second recipient. Spec §12
+  (version 1: nested vaults).
 - Photo or video handling. Permanently out of scope.
-- Any cryptography other than unmodified `age`. If a change would mean
-  `age -d` no longer suffices to recover a file, it is wrong.
+- Any cryptography other than unmodified `age` **in a repository**. If a change
+  would mean `age -d` no longer suffices to recover a file, it is wrong. What a
+  service keeps of its own is outside the format (spec §11.6): Fjord Web's is
+  the suite's encryption, from `@sovereignfs/sdk` (RFC 0005), never applied to
+  anything committed.
 - A daemon, a server, or a sync service.
 - `fjord-core` depending on git, a terminal, or a subprocess.

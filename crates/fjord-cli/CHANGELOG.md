@@ -14,10 +14,25 @@ tagging it.
 
 ### Added
 
+- **`fjord verify` reads format version 2** (spec §2–§12, RFC 0005): one `fjord.json` and no vaults, an encrypted repository with
+  one recipient, a `content` directory. New diagnostics `E113` (`content` is not a directory of the repository), `E307` (`encryption`
+  is neither an object nor `null`), `E308` (a payload with no X25519 recipient) and `W607` (a payload with further recipients too).
+  `--json` adds `repository`.
+  **This build writes version 1 only:** every command that writes refuses a version 2 repository.
 - **`fjord-core`'s `site` module knows a site's images** (RFC 0004): `image_type` (PNG, JPEG, WebP, GIF and AVIF by their first bytes; never SVG), `image_dir` (an `images/` folder in the site's vault, or `assets/images/` for a Jekyll vault under an underscore directory, which Jekyll does not serve), `image_name`, `image_ref` (the form each engine reads) and `refers_to`. Nothing of the format changes; spec §1.1 says a client may present images as a library.
+
+### Changed
+
+- **breaking: the specification is version 2.** Vaults are withdrawn: a repository is encrypted as a whole to one key, or not at all.
+  Version 1 is kept in the specification's Appendix A, and its repositories are checked and used as before.
+- `E103` is for a format version newer than 2 (version 2 is read).
+- The messages of `E112`, `E201`, `E208`, `E209` and `E302` are worded for both versions; their codes and meanings are as they were.
 
 ### Fixed
 
+- **`fjord encrypt <file>`, `fjord decrypt <file> --out` into the repository and `fjord key add|remove` refuse a repository of a
+  format version this build does not write**, as the other commands do (spec §10.1). They did not check, and with a vault left in
+  such a repository they wrote to it.
 - **A new encrypted vault's `recipients.txt` no longer says it is for "the Private vault"** and names that directory in its instructions, whatever the vault is called.
 - **A title with `<` in it is not raw HTML in a new document's heading**: `fjord new` writes `\<`, so the first line of a document is not something an editor has to refuse.
 - **A vault name that cannot be is refused in plainer words**, without a section of the specification in them.

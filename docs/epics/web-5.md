@@ -4,7 +4,7 @@ The detail of the tasks in this part of [`clients/web/ROADMAP.md`](../../clients
 in `fjord-core`, the CLI and `fjord-wasm` they need. The design is [RFC 0005](../rfcs/0005-repository-encryption-on-the-suite-model.md), with the owner's
 nine decisions of 2026-11-27; the order of work, leg by leg, is [workstream 0004](../workstreams/0004-one-repository-one-key.md).
 
-**Status:** planned on 2026-11-27; nothing built.
+**Status:** planned on 2026-11-27; P21 done.
 
 ## What the phase promises, and what it does not
 
@@ -45,7 +45,7 @@ nine decisions of 2026-11-27; the order of work, leg by leg, is [workstream 0004
 
 ### P21 Spec, fixtures and `verify`: format version 2
 
-**Status:** 📋 Planned
+**Status:** ✅ Done, additively: version 2 is read beside version 1 (below)
 
 **Design:** RFC 0005 §2, Gaps and changes (Spec, Diagnostics, `schema/`, fixtures)
 
@@ -67,6 +67,32 @@ and a `tests/fixtures/v1/` set kept for P23. The `verify --json` schema loses it
 retired codes explained; the `verify --json` output validates against the schema; `verify` mutates nothing; the pure subset builds for
 `wasm32-unknown-unknown`; RFC 0005 says which sections P21 implemented.
 
+- **Done as:** additive, so that `develop` keeps working while the writers (`init`, `scaffold`, `adopt`, the web and the module) still write
+  version 1.
+  - **Spec version 2** as described, with version 1 condensed into Appendix A (§2.3, §4 and §4.1 keep their numbers and point to it, since the
+    code and diagnostics cite them).
+  - **`fjord-core`:** `FORMAT_VERSION` stays 1 (what is written, and what `ensure_writable` allows) beside `NEWEST_READABLE_VERSION` 2.
+    `manifest.rs` reads `content` and the repository's `encryption`; `listing.rs` classifies a version 2 repository's files in the pure
+    subset (`RepositorySettings`, `classify_repository_file`); `crypto::recipient_stanzas` reads the age header's stanza types, grease left
+    out, which `age` does not expose; `verify.rs` checks version 2 and leaves version 1's path as it was. A version 2 repository is
+    `read_only` and no command writes it.
+  - **Codes:** `E113`, `E307`, `E308`, `W607`. The messages of `E112`, `E201`, `E208`, `E209`, `E302` are worded for both versions. `E103` is for
+    versions above 2. A `content` that leaves the root is the existing `E507`.
+  - **Decided:** a reader accepts a payload with further recipients and a writer never writes one: `W607`, a warning (the file reads; somebody
+    else may read it). A payload with no X25519 recipient at all is an error, `E308`: the repository's key cannot open it. The one recipient is
+    required, and is an X25519 key as written (`E209`, `E206`).
+  - **Fixed on the way:** `encrypt <file>`, `decrypt --out` into the repository and `key add|remove` did not check the version, and with a vault
+    left in a newer repository they wrote to it (invariant 4); they do now.
+  - **`--json`** adds `repository` for version 2 and keeps `vaults` (empty there): the shape is published, and fields may only be added.
+  - **Fixtures** are under `tests/fixtures/v2/` (four conforming, seventeen broken) with real payloads, made by `scripts/make-v2-fixtures.py`;
+    `broken/E103/` declares version 3.
+  - **Tests:** `fixtures.rs` (exact codes, summaries, nothing changed, each field and path rule), the schema test over version 2 too, goldens,
+    and a test that no writing command touches a version 2 repository. Seven protections switched off one at a time were each caught.
+- **Not here, moved to P24** (they need writers that write version 2): rebuilding `conforming/` as version 2 (the CLI's `init` test, the web's
+  and the module's tests hold it to version 1 until they move); a "version 1 repository" diagnostic and retiring the vault codes (`verify` still
+  checks version 1, so its codes are still emitted: they are marked *version 1 only*, not retired); the schema's vault parts; `v1/` fixtures
+  (today's are the version 1 set until `conforming/` is rebuilt). `W602` and `E306` cannot arise in version 2.
+
 ### P22 `fjord-core`: writing a version 2 repository
 
 **Status:** 📋 Planned
@@ -86,7 +112,9 @@ pure subset still builds for `wasm32-unknown-unknown`.
 
 **Status:** 📋 Planned
 
-**Design:** RFC 0005 §8
+**Design:** RFC 0005 §8; spec Appendix A.8
+
+(The version 1 fixtures are `tests/fixtures/` outside `v2/` until P24 moves them to `v1/`; this task adds the migration cases among them.)
 
 `migrate.rs`, in the pure subset: given a version 1 listing and its manifests, a plan. One vault (any kind): its manifest folded into `fjord.json`
 (`encryption`, `fileNaming`, `content` = its path), its guard to the root, its recipients file removed, every payload re-encrypted to the one key when
@@ -103,6 +131,11 @@ elsewhere first.
 **Status:** 📋 Planned
 
 **Design:** RFC 0005 §6
+
+**Carried from P21:** once nothing writes version 1, rebuild `tests/fixtures/conforming/` as version 2 and move today's version 1 fixtures to
+`tests/fixtures/v1/`; decide whether `verify` keeps checking a version 1 repository or reports only that it should be migrated (a new diagnostic),
+and if it stops, retire the version 1 codes (`E106`, `E108`, `E111`, `E202`, `E204`, `E207`, `E306`, `W601`, `W602`) into the explained gaps; take
+the vault parts out of the `verify --json` schema, as a breaking change of the CLI.
 
 `fjord init --kind … --encrypt | --no-encrypt` (journal encrypted by default, drive plaintext, site refuses `--encrypt`), with `--identity <file>`
 or a new identity written outside the repository with today's warning. `encrypt` and `decrypt` act on the repository (the checkout; `--permanent` the
@@ -132,6 +165,8 @@ migration leaves the repository either version 1 or version 2, never a mixture; 
 **Status:** 📋 Planned
 
 **Design:** RFC 0005 §2, §8
+
+(The version 2 fixtures of P21 join `discovery.json` here.)
 
 The module's API without vaults (discovery from a listing, manifests, the guard, the plans of P22) and P23's plan, for the web client. Its README
 changes with it.

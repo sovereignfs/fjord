@@ -29,6 +29,27 @@ The suite lives in `crates/fjord-core/tests/fixtures.rs`, and
 recorded as deferred. Adding a diagnostic therefore means adding a fixture,
 or saying in that file why it has none.
 
+`broken/E103/` declares version 3, newer than any build reads.
+
+## `v2/`: format version 2
+
+The fixtures above are version 1 (repositories of vaults, spec Appendix A). Version 2
+has no vaults, and its fixtures are apart, under `v2/`, until the clients that read only
+version 1 move (ROADMAP P24, P26); they are not in `discovery.json` until then.
+
+- `v2/conforming/` holds four valid repositories, each verifying with **no diagnostics**:
+  `drive` (plaintext, its whole tree content),
+  `journal` (encrypted, `fileNaming` `"id"`, tar containers), `encrypted-drive`
+  (encrypted, plain names, ASCII armor) and `site` (an Astro `ssg` whose `content` is
+  `src/content`, with the engine's files, one of them carrying an `id`, outside it).
+- `v2/broken/<code>/` emits exactly `<code>`, for each code a version 2 repository can raise
+  from its files.
+
+Their `.age` files are real, written with the reference `age` to throwaway keys whose
+identities are not kept: `verify` never decrypts. Migration tests need their own. They are
+written by [`scripts/make-v2-fixtures.py`](../../scripts/make-v2-fixtures.py), which deletes
+`v2/` and rebuilds it (new keys, so new bytes): change the script, not the files.
+
 ## `discovery.json`
 
 What the filesystem walk said about every committed fixture — which directories are vaults, what each

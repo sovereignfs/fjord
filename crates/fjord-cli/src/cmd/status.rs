@@ -150,8 +150,9 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
     if report.read_only {
         println!();
         println!(
-            "  {} made by a newer version of Fjord: readable, not writable",
-            style.warning("read-only:")
+            "  {} {} Readable, not writable.",
+            style.warning("read-only:"),
+            crate::cmd::read_only_reason(report.version)
         );
     }
 

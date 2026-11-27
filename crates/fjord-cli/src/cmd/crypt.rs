@@ -15,7 +15,9 @@
 //! plaintext inside one.
 
 use crate::cli::{DecryptArgs, EncryptArgs, ExitCode, GlobalArgs};
-use crate::cmd::{find_root, load_identities, repo_relative, resolve_destination, usage, Style};
+use crate::cmd::{
+    ensure_writable, find_root, load_identities, repo_relative, resolve_destination, usage, Style,
+};
 use anyhow::{Context, Result};
 use fjord_core::vault::{self, Vault};
 use fjord_core::{crypto, store};
@@ -55,6 +57,10 @@ pub fn encrypt(args: &EncryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
             ));
         }
         return crate::cmd::checkout::encrypt(&root, &vault, args, global);
+    }
+    // One file is written to the repository, so it has to be one this build writes. Spec §10.1.
+    if let Some(code) = ensure_writable(&root)? {
+        return Ok(code);
     }
     if args.permanent || !args.recipient.is_empty() || args.commit {
         return Ok(usage(
@@ -257,6 +263,12 @@ pub fn decrypt(args: &DecryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
         if let Some(problem) = destination_inside_encrypted_vault(&root, out)? {
             return Ok(usage(problem));
         }
+        // Writing into the repository is writing to it. Spec §10.1. (Reading one is always allowed.)
+        if is_inside_repository(&root, out)? {
+            if let Some(code) = ensure_writable(&root)? {
+                return Ok(code);
+            }
+        }
     }
 
     let identities = load_identities(global)?;
@@ -306,6 +318,13 @@ fn encrypted_vault(root: &Path, relative: &str) -> Result<std::result::Result<Va
         ))));
     }
     Ok(Ok(vault))
+}
+
+/// Whether writing to `out` writes inside the repository, links followed.
+fn is_inside_repository(root: &Path, out: &Path) -> Result<bool> {
+    let canonical_root = std::fs::canonicalize(root)
+        .with_context(|| format!("could not resolve {}", root.display()))?;
+    Ok(resolve_destination(out).starts_with(canonical_root))
 }
 
 /// Why writing plaintext to `out` would be wrong, if it would be.

@@ -1,6 +1,6 @@
 # Workstream 0004 — One repository, one key
 
-**Status:** 📋 Planned\
+**Status:** ⏳ Leg 1 in progress (P21 done)\
 **Date:** November 2026\
 **Author:** Claude Code, from a design conversation with the owner (2026-11-27)\
 **Goal owner:** the repository's owner (kasunben)\
@@ -22,7 +22,7 @@ one click, and nothing anyone wrote is lost on the way.
 
 ## Definition of done
 
-- [ ] The spec is version 2: no vaults, `encryption` and `content` in `fjord.json`, one recipient, the two layers in §11 (P21).
+- [x] The spec is version 2: no vaults, `encryption` and `content` in `fjord.json`, one recipient, the two layers in §11 (P21).
 - [ ] `fjord-core` writes and verifies version 2 and plans a migration from version 1; the CLI has one repository and one key, and `fjord migrate`
       (P22–P25).
 - [ ] `fjord-wasm` agrees with the CLI on every fixture, version 1 and 2 (P26).
@@ -81,8 +81,9 @@ write); whether password-sealed links move onto an SDK KDF (5c.3); how a native 
 | 5 | What the server stores | 5c.1, 5c.2, 5c.3, 5c.4 | No | The marker test finds nothing in drafts, comments, share records or repositories kept here |
 | 6 | Review and words | 5d.1, 5d.2 | **Yes**: the owner reads the review before a release says any of it | Every promise is a test or a stated exception; no document but history mentions vaults |
 
-Each task is its own branch and draft PR; a leg ends at its review gate ([README](README.md#legs)). No version bumps in a leg: releases are their
-own PRs (`RELEASING.md`), and leg 1's release waits (see Risks).
+Each task is committed to `develop` directly, locally and one logical change at a time, at the owner's request (2026-11-27), instead of a branch and
+draft PR each; every commit builds and passes its checks, and nothing is pushed without being asked. A leg ends at its review gate
+([README](README.md#legs)). No version bumps in a leg: releases are their own PRs (`RELEASING.md`), and leg 1's release waits (see Risks).
 
 ## Leg detail
 
@@ -95,11 +96,12 @@ before anyone's repository can be version 2, and is cheapest to prove on the CLI
 
 **Technical notes:**
 
-- The spec changes in P21 with the code that reads it, not ahead of it (`docs/rfcs/README.md`); P22 and P23 correct it where the code shows it wrong.
-- Retired diagnostic codes are never reused: add them to the explained gaps in `diagnostics.rs` (beside `E107 | E205 | W603`) and say in the CLI
-  README's tables why each is missing, or `readme_diagnostics.rs` fails.
-- Keep `tests/fixtures/v1/` as version 1 repositories copied from today's `conforming/` and from the broken fixtures that matter to migration
-  (several recipients, several vaults, a vault below the root, files outside a vault, `fileNaming: "id"`, a checkout in progress).
+- The spec changed in P21 with the code that reads it (`docs/rfcs/README.md`); P22 and P23 correct it where the code shows it wrong.
+- P21 added version 2 beside version 1 so that nothing broke: the writers still write version 1 (`FORMAT_VERSION`), and version 2 fixtures are in
+  `tests/fixtures/v2/`. P24 carries the flip: rebuild `conforming/`, move version 1's fixtures to `v1/`, and decide whether the vault codes are
+  retired (then into the explained gaps in `diagnostics.rs`, with the CLI README saying why, or `readme_diagnostics.rs` fails).
+- Migration cases to add by P23, among the version 1 fixtures: several recipients, several vaults, a vault below the root, files outside a vault,
+  `fileNaming: "id"`, a checkout in progress.
 - `vault.rs` is where most of the removal is; `listing.rs`'s discovery from a listing must stay in the pure subset (`cargo check -p fjord-core
   --no-default-features --target wasm32-unknown-unknown`).
 - The cross-validation with the reference `age` binary is the most important test in the repository (AGENTS.md); it must pass with one recipient
@@ -209,3 +211,4 @@ exception or a fix before any release says it.
 | --- | --- | --- |
 | 0.1 | 2026-11-27 | Initial draft, from RFC 0005 and its nine decisions |
 | 0.2 | 2026-11-27 | RFC 0005 accepted by the owner; leg 1 may start |
+| 0.3 | 2026-11-27 | P21 done, additively (version 2 read beside version 1; the flip of fixtures, codes and schema moved to P24). Tasks are committed straight to `develop`, at the owner's request |

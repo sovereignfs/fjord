@@ -15,7 +15,9 @@
 //!   wording is tested.
 
 use crate::cli::{ExitCode, GlobalArgs, KeyCommand};
-use crate::cmd::{default_identity_path, enclosing_repository, find_root, plural, usage, Style};
+use crate::cmd::{
+    default_identity_path, enclosing_repository, ensure_writable, find_root, plural, usage, Style,
+};
 use anyhow::{Context, Result};
 use fjord_core::crypto;
 use fjord_core::manifest::{self, RecipientKind};
@@ -123,6 +125,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn add(recipient: &str, vault_name: &str, global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
+    if let Some(code) = ensure_writable(&root)? {
+        return Ok(code);
+    }
     let vault = match resolve(&root, vault_name)? {
         Ok(vault) => vault,
         Err(code) => return Ok(code),
@@ -269,6 +274,9 @@ fn list(vault_name: Option<&str>, global: &GlobalArgs) -> Result<ExitCode> {
 
 fn remove(recipient: &str, vault_name: &str, global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
+    if let Some(code) = ensure_writable(&root)? {
+        return Ok(code);
+    }
     let vault = match resolve(&root, vault_name)? {
         Ok(vault) => vault,
         Err(code) => return Ok(code),

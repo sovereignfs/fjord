@@ -134,8 +134,9 @@ unmodified), §6.3 suffix, §6.4 containers, §6.6 checkouts (now of the reposit
 (now of the repository; a site refuses).
 
 **One recipient.** A writer MUST encrypt to exactly `encryption.recipient`. A reader MUST be able to decrypt with that identity.
-Open: whether a reader tolerates a payload with several stanzas (one from today's multi-recipient vaults) — age decrypts it with any
-one of them, so this is free and helps migration; proposed **yes, read; never write**.
+A reader accepts a payload with several stanzas (one from today's multi-recipient vaults), since age decrypts it with any one of
+them, and a writer never writes one (settled in P21); `verify` warns (`W607`). A payload with no X25519 recipient at all is an error
+(`E308`).
 
 **Format version.** `fjord: 2` (decided, 2), with version 1 readable and migrated by an explicit command (§8), because version 1 is
 written by released CLIs and lives in people's repositories. A v1 client meeting a v2 repository already refuses to write (§10.1),
@@ -301,9 +302,18 @@ Taken by the owner on 2026-11-27, each on the option this RFC recommended.
 | 8 | Comments | Encrypted under a comment key per document, carried in a share link's fragment for anonymous commenters; nothing of a comment in notifications or mail |
 | 9 | Escrow and the age identity | Accepted: a core with escrow on can recover a person's age key and so their encrypted repositories; said before a person's first encrypted repository and in the operators' documentation |
 
-Still open, to settle in the workstream rather than here: whether a reader accepts a payload with several age stanzas (proposed: read,
-never write, which eases migration); the move onto `@sovereignfs/auth` for the session's key secret (a prerequisite); how a native
-client gets the key while the SDK has no release for one; and whether password-sealed links move onto an SDK KDF.
+Still open, to settle in the workstream rather than here: the move onto `@sovereignfs/auth` for the session's key secret (a
+prerequisite); how a native client gets the key while the SDK has no release for one; and whether password-sealed links move onto an
+SDK KDF. Settled since: a reader accepts a payload with several age stanzas and a writer writes one only (P21).
+
+## Implementation
+
+| Task | Implemented |
+| --- | --- |
+| P21 | §2's format and the spec's version 2 text (§1–§12, version 1 in Appendix A); `verify` reads version 2 beside version 1 (`E113`, `E307`, `E308`, `W607`). Not yet: the writers, the retirement of vault codes, the v1-repository diagnostic, the rebuilt fixtures and the schema's vault parts, which P24 takes (P21 would otherwise have broken every writer, which still writes version 1) |
+
+Where this differs from the design above: a version 2 payload with several stanzas is a warning; the version 1 codes are not retired
+while version 1 is checked; `--json` keeps `vaults`, empty for version 2, and adds `repository`.
 
 The next step is a workstream that orders the tasks: spec and `fjord-core` (with `migrate`) first, the CLI, then `fjord-wasm`, then
 the web client's move onto `@sovereignfs/auth`, its keys, browsing and migration, then the server-side data of §5, then the security

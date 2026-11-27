@@ -190,7 +190,7 @@ Planned on 2026-11-27. Vaults go: the repository is the unit of encryption (form
 
 | #                                                                                    | Task                                             | Status     |
 | ------------------------------------------------------------------------------------ | ------------------------------------------------ | ---------- |
-| [P21](../../docs/epics/web-5.md#p21-spec-fixtures-and-verify-format-version-2)       | Spec, fixtures and `verify`: format version 2    | 📋 Planned |
+| [P21](../../docs/epics/web-5.md#p21-spec-fixtures-and-verify-format-version-2)       | Spec, fixtures and `verify`: format version 2    | ✅ Done    |
 | [P22](../../docs/epics/web-5.md#p22-fjord-core-writing-a-version-2-repository)       | `fjord-core`: writing a version 2 repository     | 📋 Planned |
 | [P23](../../docs/epics/web-5.md#p23-fjord-core-the-migration-plan)                   | `fjord-core`: the migration plan                 | 📋 Planned |
 | [P24](../../docs/epics/web-5.md#p24-cli-one-repository-one-key)                      | CLI: one repository, one key                     | 📋 Planned |

@@ -133,6 +133,175 @@ fn golden_unsupported_version() {
     assert_golden("E103", &stdout_of(&fjord("broken/E103", &["verify"])));
 }
 
+// --- Version 2: read, not yet written ------------------------------------
+
+#[test]
+fn golden_version_2_journal() {
+    assert_golden(
+        "v2-journal",
+        &stdout_of(&fjord("v2/conforming/journal", &["verify"])),
+    );
+}
+
+#[test]
+fn golden_version_2_plaintext_in_an_encrypted_repository() {
+    assert_golden("v2-E201", &stdout_of(&fjord("v2/broken/E201", &["verify"])));
+}
+
+#[test]
+fn a_version_2_report_describes_the_repository_and_no_vaults() {
+    let output = fjord("v2/conforming/site", &["verify", "--json"]);
+    assert_eq!(code_of(&output), 0, "stdout: {}", stdout_of(&output));
+    let document: Value = serde_json::from_str(&stdout_of(&output)).expect("JSON");
+    assert_eq!(document["formatVersion"], Value::from(2));
+    assert_eq!(document["conforms"], Value::Bool(true));
+    assert_eq!(document["readOnly"], Value::Bool(true));
+    assert_eq!(document["vaults"], serde_json::json!([]));
+    assert_eq!(
+        document["repository"],
+        serde_json::json!({
+            "encrypted": false,
+            "fileNaming": null,
+            "content": "src/content",
+            "docs": 1,
+            "files": 0,
+        })
+    );
+}
+
+#[test]
+fn a_version_1_report_has_no_repository_object() {
+    let output = fjord("conforming", &["verify", "--json"]);
+    let document: Value = serde_json::from_str(&stdout_of(&output)).expect("JSON");
+    assert!(document.get("repository").is_none());
+}
+
+#[test]
+fn a_vault_cannot_be_asked_for_in_a_version_2_repository() {
+    let output = fjord("v2/conforming/drive", &["verify", "--vault", "Notes"]);
+    assert_eq!(code_of(&output), 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no vaults"));
+}
+
+/// Spec §10.1 and invariant 4: this build reads version 2 and writes version 1, so every command that writes refuses a
+/// version 2 repository, and one newer still, and leaves it as it was. The copy keeps a vault, as a repository half moved
+/// would: without one, most of these commands would find nothing to write to and the check would not be tested.
+#[test]
+fn nothing_writes_to_a_repository_this_build_does_not_write() {
+    let recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let other = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";
+    for (version, said_why) in [
+        (2, "reads but does not write yet"),
+        (3, "made by a newer version of Fjord"),
+    ] {
+        let copy = tempfile::tempdir().expect("temporary directory");
+        let root = copy.path();
+        copy_tree(&fixtures().join("v2/conforming/drive"), root);
+        let manifest = std::fs::read_to_string(root.join("fjord.json")).expect("read");
+        std::fs::write(
+            root.join("fjord.json"),
+            manifest.replace("\"fjord\": 2", &format!("\"fjord\": {version}")),
+        )
+        .expect("write");
+        let vault = root.join("Stray");
+        std::fs::create_dir_all(&vault).expect("create");
+        std::fs::write(
+            vault.join("fjord.vault.json"),
+            r#"{"fjord":1,"id":"01jagc4k7psd5vnz8qmt3yxb4k","name":"Stray","createdAt":"2026-11-27T09:34:00Z",
+"encryption":{"tool":"age","recipients":"recipients.txt","suffix":".age","container":"none","armor":false},
+"fileNaming":"plain"}"#,
+        )
+        .expect("write");
+        std::fs::write(vault.join("recipients.txt"), format!("{recipient}\n")).expect("write");
+        std::fs::write(vault.join("plain.md"), "in the clear\n").expect("write");
+        std::fs::copy(
+            fixtures().join("v2/conforming/encrypted-drive/scan.pdf.age"),
+            vault.join("scan.pdf.age"),
+        )
+        .expect("copy");
+        let into_vault = vault.join("out.pdf").to_string_lossy().into_owned();
+        let into_drive = root.join("Notes/out.pdf").to_string_lossy().into_owned();
+        let before = digest(root);
+
+        for arguments in [
+            &["verify", "--fix"][..],
+            &["new", "Notes/idea.md"],
+            &["sync"],
+            &["rekey", "Stray"],
+            &["vault", "add", "Extra"],
+            &["import", "elsewhere", "Stray"],
+            &["open", "Stray/scan.pdf.age"],
+            &["encrypt", "Stray/plain.md"],
+            &["encrypt", "Stray"],
+            &["decrypt", "Stray"],
+            &["decrypt", "Stray/scan.pdf.age", "--out", &into_vault],
+            &["decrypt", "Stray/scan.pdf.age", "--out", &into_drive],
+            &["key", "add", other, "--vault", "Stray"],
+            &["key", "remove", recipient, "--vault", "Stray"],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_fjord"))
+                .arg("-C")
+                .arg(root)
+                .arg("--no-input")
+                .args(arguments)
+                .env("NO_COLOR", "1")
+                .env("FJORD_CONFIG_DIR", root.join("no-config"))
+                .output()
+                .expect("run fjord");
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                digest(root),
+                before,
+                "version {version} {arguments:?} changed the repository: {said}"
+            );
+            assert_eq!(
+                code_of(&output),
+                2,
+                "version {version} {arguments:?}: {said}"
+            );
+            // `decrypt --out` into the vault is refused first, for the plaintext it would leave there (invariant 1).
+            if !arguments.contains(&into_vault.as_str()) {
+                assert!(
+                    said.contains(said_why),
+                    "version {version} {arguments:?}: {said}"
+                );
+            }
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            std::fs::create_dir_all(&target).expect("create");
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}
+
+/// Every file of a directory and its bytes, in order.
+fn digest(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read");
+                found.push((path.to_string_lossy().into_owned(), bytes));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 // --- The JSON contract ---------------------------------------------------
 
 #[test]
@@ -182,7 +351,7 @@ fn json_marks_a_newer_repository_read_only() {
     let output = fjord("broken/E103", &["verify", "--json"]);
     let document: Value = serde_json::from_str(&stdout_of(&output)).expect("JSON");
     assert_eq!(document["readOnly"], Value::Bool(true));
-    assert_eq!(document["formatVersion"], Value::from(2));
+    assert_eq!(document["formatVersion"], Value::from(3));
 }
 
 #[test]
@@ -208,6 +377,17 @@ fn fixture_names() -> Vec<String> {
         .collect();
     found.sort();
     names.append(&mut found);
+    // Version 2, whose report adds `repository` (and no vaults).
+    for group in ["v2/conforming", "v2/broken"] {
+        let mut found: Vec<String> = std::fs::read_dir(fixtures().join(group))
+            .expect("version 2 fixtures")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| format!("{group}/{}", entry.file_name().to_string_lossy()))
+            .collect();
+        found.sort();
+        names.append(&mut found);
+    }
     names
 }
 

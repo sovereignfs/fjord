@@ -179,13 +179,35 @@ pub fn ensure_writable(root: &Path) -> Result<Option<ExitCode>> {
     match manifest.version() {
         Some(version) if version > i64::from(fjord_core::FORMAT_VERSION) => {
             Ok(Some(usage(format!(
-                "this repository declares Fjord format version {version}, and this build \
-                 implements {}. Reading it is fine; writing to it is not, because a newer \
-                 version may store things this build would silently destroy. Upgrade fjord.",
-                fjord_core::FORMAT_VERSION
+                "{} Reading it is fine; writing to it is not, because it may hold things this build \
+                 would silently destroy.",
+                capitalised(&read_only_reason(Some(version)))
             ))))
         }
         _ => Ok(None),
+    }
+}
+
+/// Why this build may not write to a repository declaring `version`: it reads it but does not write it yet, or it is
+/// newer than anything this build reads. Spec §10.1.
+pub fn read_only_reason(version: Option<i64>) -> String {
+    match version {
+        Some(version) if version == i64::from(fjord_core::NEWEST_READABLE_VERSION) => format!(
+            "this repository is Fjord format version {version}, which this build reads but does not write yet."
+        ),
+        Some(version) => format!(
+            "this repository was made by a newer version of Fjord (format version {version}; this build writes {}).",
+            fjord_core::FORMAT_VERSION
+        ),
+        None => "this repository was made by a newer version of Fjord.".to_string(),
+    }
+}
+
+fn capitalised(sentence: &str) -> String {
+    let mut characters = sentence.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().chain(characters).collect(),
+        None => String::new(),
     }
 }
 

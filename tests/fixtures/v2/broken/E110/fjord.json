@@ -1,0 +1,14 @@
+{
+  "fjord": 2,
+  "id": "01jagc4k7pqw2xn8rvty5zb3md",
+  "name": "Fixture",
+  "createdAt": "2026-11-27T09:34:00Z",
+  "encryption": {
+    "tool": "age",
+    "recipient": "age1jsypjzt7wtkxwzxp6tc3003c9vtm67usx89c0nfqlsjkf24k8yyq5rftg9",
+    "suffix": ".age",
+    "container": "none",
+    "armor": "yes",
+    "fileNaming": "plain"
+  }
+}

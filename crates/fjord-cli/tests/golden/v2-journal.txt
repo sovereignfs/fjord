@@ -1,0 +1,6 @@
+  ✓ fjord.json          format version 2 · journal · encrypted · 2 files
+
+  0 errors, 0 warnings
+
+  read-only: this repository is Fjord format version 2, which this build reads but does not write yet.
+  Reading it is fine; this build must not write to it.

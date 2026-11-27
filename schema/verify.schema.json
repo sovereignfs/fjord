@@ -37,7 +37,7 @@
     },
     "readOnly": {
       "type": "boolean",
-      "description": "True when the repository declares a format version newer than this build implements. Writing to it is forbidden (spec §10.1)."
+      "description": "True when this build must not write to the repository: it declares a format version newer than the one this build writes, whether or not this build can read it. Writing to it is forbidden (spec §10.1)."
     },
     "repositoryKind": {
       "type": "string",
@@ -54,7 +54,7 @@
     },
     "vaults": {
       "type": "array",
-      "description": "Vaults discovered on the filesystem, which is authoritative (spec §2.1). A vault whose manifest could not be parsed is absent from this list and present in `diagnostics`.",
+      "description": "The vaults of a version 1 repository, discovered on the filesystem, which is authoritative (spec Appendix A.2). A vault whose manifest could not be parsed is absent from this list and present in `diagnostics`. Empty for a version 2 repository, which has none: see `repository`.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -96,6 +96,36 @@
             "minimum": 0,
             "description": "Every other file, vault machinery excluded."
           }
+        }
+      }
+    },
+    "repository": {
+      "type": "object",
+      "description": "Present only for a version 2 repository: what it holds (spec §2, §3.2, §3.3). A version 1 report has none, and describes `vaults`.",
+      "additionalProperties": false,
+      "required": ["encrypted", "fileNaming", "content", "docs", "files"],
+      "properties": {
+        "encrypted": {
+          "type": ["boolean", "null"],
+          "description": "Null when `encryption` is neither an object nor null, which is reported as E307."
+        },
+        "fileNaming": {
+          "type": ["string", "null"],
+          "description": "\"plain\" or \"id\" for an encrypted repository, as written; null for a plaintext one. Any other value is reported as E110 and passed through here as written."
+        },
+        "content": {
+          "type": ["string", "null"],
+          "description": "The content directory as written; null when absent (the root) or not a string."
+        },
+        "docs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files carrying a valid frontmatter `id` (spec §8). Zero for an encrypted repository: nothing is decrypted."
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Every other content file, and the payloads of an encrypted repository."
         }
       }
     },

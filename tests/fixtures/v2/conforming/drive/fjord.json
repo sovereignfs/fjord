@@ -1,0 +1,10 @@
+{
+  "fjord": 2,
+  "id": "01jagc4k7pqw2xn8rvty5zb3md",
+  "name": "Drive",
+  "createdAt": "2026-11-27T09:34:00Z",
+  "generator": "fjord 0.6.0",
+  "futureField": {
+    "kept": true
+  }
+}

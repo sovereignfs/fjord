@@ -40,6 +40,14 @@ const COMMITTED: &[&str] = &[
     "E401", "E402", "E403", "E404", "E405", "E507", "W601", "W602", "W606",
 ];
 
+/// Committed version 2 fixtures, `tests/fixtures/v2/broken/<code>/`: each emits exactly its code. They are the codes a
+/// version 2 repository can raise from its files alone, and they live apart from version 1's so that the clients that still
+/// read only version 1 do not meet them (they are not in `discovery.json` until ROADMAP P26).
+const COMMITTED_V2: &[&str] = &[
+    "E104", "E110", "E112", "E113", "E201", "E203", "E206", "E208", "E209", "E301", "E302", "E304",
+    "E305", "E307", "E308", "E507", "W607",
+];
+
 /// Built at test time: a name that must never reach a commit.
 const SYNTHESISED: &[&str] = &[
     "E501", "E502", "E503", "E505", "E506", "E508", "W604", "W605",
@@ -159,6 +167,7 @@ fn every_diagnostic_is_covered() {
     for code in Code::all() {
         let id = code.as_str();
         let covered = COMMITTED.contains(&id)
+            || COMMITTED_V2.contains(&id)
             || SYNTHESISED.contains(&id)
             || PREDICATE_ONLY.contains(&id)
             || DEFERRED.contains(&id);
@@ -570,7 +579,7 @@ fn a_newer_format_version_is_read_only() {
     // Invariant 4: reading is permitted, writing must be refused.
     let report = run(&fixtures().join("broken").join("E103"));
     assert!(report.read_only);
-    assert_eq!(report.version, Some(2));
+    assert_eq!(report.version, Some(3));
     assert!(!report.conforms());
 }
 
@@ -763,4 +772,291 @@ fn a_recipient_whose_checksum_fails_is_reported_not_counted() {
         private.recipients, 1,
         "the bad key was counted as a usable recipient"
     );
+}
+
+// --- Version 2 -----------------------------------------------------------
+
+fn v2(name: &str) -> PathBuf {
+    fixtures().join("v2").join(name)
+}
+
+/// A copy of a version 2 fixture, to change.
+fn copy_of(name: &str) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    copy_directory(&v2(name), temp.path());
+    temp
+}
+
+/// Rewrite a temporary repository's `fjord.json`.
+fn edit_manifest(root: &Path, edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
+    let path = root.join("fjord.json");
+    let mut manifest: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(&path).expect("read")).expect("an object");
+    edit(&mut manifest);
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&manifest).expect("serialise"),
+    )
+    .expect("write");
+}
+
+fn details(report: &Report) -> Vec<String> {
+    report
+        .diagnostics
+        .iter()
+        .map(|d| d.detail.clone().unwrap_or_default())
+        .collect()
+}
+
+#[test]
+fn every_conforming_version_2_fixture_emits_nothing() {
+    // Name, encrypted, naming, docs, files.
+    let expected = [
+        ("drive", Some(false), None, 2, 3),
+        ("encrypted-drive", Some(true), Some("plain"), 0, 2),
+        ("journal", Some(true), Some("id"), 0, 2),
+        ("site", Some(false), None, 1, 0),
+    ];
+    let found: Vec<String> = fs::read_dir(v2("conforming"))
+        .expect("conforming")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        found.len(),
+        expected.len(),
+        "an unaccounted conforming fixture: {found:?}"
+    );
+
+    for (name, encrypted, naming, docs, files) in expected {
+        let report = run(&v2(&format!("conforming/{name}")));
+        assert!(
+            report.diagnostics.is_empty(),
+            "{name}: {:#?}",
+            report.diagnostics
+        );
+        assert!(report.vaults.is_empty(), "{name}: version 2 has no vaults");
+        assert_eq!(report.version, Some(2), "{name}");
+        // Read, and not yet written by this build.
+        assert!(report.read_only, "{name}");
+        let summary = report.repository.expect("a version 2 summary");
+        assert_eq!(summary.encrypted, encrypted, "{name}");
+        assert_eq!(summary.file_naming.as_deref(), naming, "{name}");
+        assert_eq!((summary.docs, summary.files), (docs, files), "{name}");
+    }
+}
+
+#[test]
+fn each_version_2_broken_fixture_emits_exactly_its_code() {
+    let mut on_disk: Vec<String> = fs::read_dir(v2("broken"))
+        .expect("broken")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        on_disk, COMMITTED_V2,
+        "the version 2 fixtures and their list differ"
+    );
+    for code in COMMITTED_V2 {
+        assert_eq!(
+            codes(&v2(&format!("broken/{code}"))),
+            vec![code.to_string()],
+            "version 2 fixture {code}"
+        );
+    }
+}
+
+#[test]
+fn verify_mutates_nothing_in_a_version_2_repository() {
+    for name in ["conforming/journal", "broken/E201", "broken/W607"] {
+        let root = v2(name);
+        let before = tree_digest(&root);
+        run(&root);
+        assert_eq!(before, tree_digest(&root), "{name}");
+    }
+}
+
+#[test]
+fn a_version_1_report_has_no_repository_summary() {
+    assert!(run(&fixtures().join("conforming")).repository.is_none());
+}
+
+#[test]
+fn absent_and_null_encryption_are_both_plaintext() {
+    let temp = copy_of("conforming/drive");
+    edit_manifest(temp.path(), |m| {
+        m.insert("encryption".into(), serde_json::Value::Null);
+    });
+    let report = run(temp.path());
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    assert_eq!(report.repository.unwrap().encrypted, Some(false));
+}
+
+#[test]
+fn a_recipient_is_an_age_x25519_key_written_as_it_is() {
+    let good = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    for (written, code) in [
+        ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ", "E209"),
+        ("scrypt", "E206"),
+        ("", "E209"),
+        ("# a comment", "E209"),
+        (&format!(" {good}"), "E209"),
+        (&format!("{good}\n{good}"), "E209"),
+        // The last character changed: the shape is right and the checksum is not.
+        (&format!("{}q", &good[..good.len() - 1]), "E209"),
+    ] {
+        let temp = copy_of("conforming/encrypted-drive");
+        edit_manifest(temp.path(), |m| {
+            m["encryption"]["recipient"] = serde_json::Value::from(written);
+        });
+        assert_eq!(codes(temp.path()), vec![code.to_string()], "{written:?}");
+    }
+}
+
+#[test]
+fn content_must_be_a_directory_of_the_repository_and_stay_inside_it() {
+    for (content, code) in [
+        (serde_json::json!("nowhere"), "E113"),
+        // A file is not a directory.
+        (serde_json::json!("README.md"), "E113"),
+        (serde_json::json!("Notes/"), "E113"),
+        (serde_json::json!(".git"), "E113"),
+        (serde_json::json!(".fjord"), "E113"),
+        (serde_json::json!("."), "E113"),
+        (serde_json::json!("/Notes"), "E507"),
+        (serde_json::json!("Notes/../.."), "E507"),
+        (serde_json::json!(7), "E110"),
+    ] {
+        let temp = copy_of("conforming/drive");
+        edit_manifest(temp.path(), |m| {
+            m.insert("content".into(), content.clone());
+        });
+        assert_eq!(codes(temp.path()), vec![code.to_string()], "{content}");
+    }
+    let temp = copy_of("conforming/drive");
+    edit_manifest(temp.path(), |m| {
+        m.insert("content".into(), serde_json::json!("Notes/Deeper"));
+    });
+    let report = run(temp.path());
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    assert_eq!(report.repository.unwrap().docs, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_content_reached_through_a_link_is_not_a_directory_of_the_repository() {
+    let temp = copy_of("conforming/drive");
+    std::os::unix::fs::symlink("Notes", temp.path().join("linked")).expect("symlink");
+    edit_manifest(temp.path(), |m| {
+        m.insert("content".into(), serde_json::json!("linked"));
+    });
+    assert_eq!(codes(temp.path()), vec!["E113"]);
+}
+
+#[test]
+fn nothing_outside_a_plaintext_repositorys_content_is_checked_as_a_doc() {
+    let temp = copy_of("conforming/site");
+    fs::write(
+        temp.path().join("src/layouts/broken.md"),
+        "---\nid: [\n---\n",
+    )
+    .expect("write");
+    let report = run(temp.path());
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    // The same file inside the content is checked.
+    fs::copy(
+        temp.path().join("src/layouts/broken.md"),
+        temp.path().join("src/content/broken.md"),
+    )
+    .expect("copy");
+    assert_eq!(codes(temp.path()), vec!["E402"]);
+}
+
+#[test]
+fn an_id_is_unique_across_a_version_2_repository() {
+    let temp = copy_of("conforming/drive");
+    fs::copy(
+        temp.path().join("Notes/welcome.md"),
+        temp.path().join("copy.md"),
+    )
+    .expect("copy");
+    assert_eq!(codes(temp.path()), vec!["E401"]);
+}
+
+#[test]
+fn an_encrypted_repository_takes_only_payloads_anywhere_but_its_own_files() {
+    let temp = copy_of("conforming/journal");
+    edit_manifest(temp.path(), |m| {
+        m.insert("content".into(), serde_json::json!("2026-11-27"));
+    });
+    // `content` relaxes nothing: a stray outside it is still a stray, and so is a README below the root.
+    fs::write(temp.path().join("2026-11-26/notes.md"), "in the clear\n").expect("write");
+    fs::write(temp.path().join("2026-11-26/README.md"), "no\n").expect("write");
+    assert_eq!(codes(temp.path()), vec!["E201", "E201"]);
+}
+
+#[test]
+fn the_fields_of_the_encryption_object_are_checked_one_by_one() {
+    for (field, value) in [
+        ("suffix", serde_json::json!(".enc")),
+        ("suffix", serde_json::json!(1)),
+        ("container", serde_json::json!("zip")),
+        ("container", serde_json::json!(false)),
+        ("fileNaming", serde_json::json!("slug")),
+        ("recipient", serde_json::json!(["age1"])),
+    ] {
+        let temp = copy_of("conforming/encrypted-drive");
+        edit_manifest(temp.path(), |m| {
+            m["encryption"][field] = value.clone();
+        });
+        let found = codes(temp.path());
+        assert!(
+            found.contains(&"E110".to_string()),
+            "{field}={value}: {found:?}"
+        );
+    }
+    for field in [
+        "tool",
+        "recipient",
+        "suffix",
+        "container",
+        "armor",
+        "fileNaming",
+    ] {
+        let temp = copy_of("conforming/encrypted-drive");
+        edit_manifest(temp.path(), |m| {
+            m["encryption"]
+                .as_object_mut()
+                .expect("object")
+                .remove(field);
+        });
+        assert!(codes(temp.path()).contains(&"E104".to_string()), "{field}");
+    }
+}
+
+#[test]
+fn a_version_2_manifest_needs_no_vaults_and_keeps_what_it_does_not_know() {
+    let temp = copy_of("conforming/drive");
+    edit_manifest(temp.path(), |m| {
+        m.remove("name");
+    });
+    assert_eq!(codes(temp.path()), vec!["E104"]);
+}
+
+#[test]
+fn a_payload_for_more_than_one_recipient_says_what_it_was_written_to() {
+    let report = run(&v2("broken/W607"));
+    assert_eq!(details(&report), vec!["written to: X25519, X25519"]);
+    assert!(report.conforms(), "a warning: it can still be read");
+}
+
+#[test]
+fn a_payload_with_no_x25519_recipient_cannot_be_opened_and_does_not_conform() {
+    let report = run(&v2("broken/E308"));
+    assert_eq!(details(&report), vec!["written to: ssh-ed25519"]);
+    assert!(!report.conforms());
+    // A passphrase is the same: nothing the repository's key opens.
+    let temp = copy_of("conforming/encrypted-drive");
+    let sealed = fjord_core::crypto::seal_with_passphrase(b"x", "correct horse", 10).expect("seal");
+    fs::write(temp.path().join("Legal/passphrase.age"), sealed).expect("write");
+    assert_eq!(codes(temp.path()), vec!["E308"]);
 }

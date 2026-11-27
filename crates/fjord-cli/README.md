@@ -246,7 +246,7 @@ one error.
 | --- | --- |
 | `--json` | Machine-readable output. For CI. |
 | `--fix` | Repair `fjord.json` where it disagrees with the disk — see [What `--fix` does](#what---fix-does). |
-| `--vault <name>` | Check one vault, by directory or by label. |
+| `--vault <name>` | Check one vault, by directory or by label. Version 1 repositories only. |
 | `--strict` | Treat warnings as errors. |
 
 Exits `0` when conforming, `1` when any error is found. Warnings alone do not
@@ -254,8 +254,27 @@ change the exit code unless `--strict` is given.
 
 A repository of a kind other than `drive` names it on the first line
 (`format version 1 · journal`), and `--json` reports it as `repositoryKind`, `"drive"` when
-none is declared. A journal or site without exactly one vault is `E111`, and a site whose vault is
+none is declared. In version 1, a journal or site without exactly one vault is `E111`, and a site that is
 encrypted is `E112`.
+
+#### Version 2 repositories
+
+`verify` checks a repository of **format version 2**, one `fjord.json` and no vaults (spec §2–§12), and says what it holds on its
+one line:
+
+```
+$ fjord verify
+  ✓ fjord.json          format version 2 · journal · encrypted · 2 files
+
+  0 errors, 0 warnings
+
+  read-only: this repository is Fjord format version 2, which this build reads but does not write yet.
+  Reading it is fine; this build must not write to it.
+```
+
+`--json` then adds `repository` (whether it is encrypted, its file naming and content, and how many Docs and files) and an empty
+`vaults`. **This build reads version 2 and writes version 1:** every command that writes refuses a version 2 repository, and `ls`
+and `grep` find nothing in it, since they look in vaults. A version 1 repository is checked and used as before.
 
 The `--json` shape is published API, specified by
 [`schema/verify.schema.json`](https://github.com/sovereignfs/fjord/blob/main/schema/verify.schema.json) and checked against
@@ -841,39 +860,42 @@ changes — new checks get new codes.
 | --- | --- |
 | `E101` | `fjord.json` missing |
 | `E102` | `fjord.json` is not valid JSON |
-| `E103` | Format version newer than this tool supports — read-only |
+| `E103` | Format version newer than this tool reads — read-only |
 | `E104` | Required field missing |
 | `E105` | Field is not a valid ULID |
-| `E106` | Vault listed in the manifest does not exist on disk |
-| `E108` | Vault `id` disagrees with its `fjord.vault.json` |
+| `E106` | Vault listed in the manifest does not exist on disk (version 1) |
+| `E108` | Vault `id` disagrees with its `fjord.vault.json` (version 1) |
 | `E109` | `.gitattributes` missing or lacks the `*.age -merge` guard |
 | `E110` | Field value is not valid for its type or domain |
-| `E111` | A `journal` or `ssg` repository does not have exactly one vault (spec §3.1) |
-| `E112` | The vault of an `ssg` repository is encrypted; a site's content must be plaintext (spec §3.1) |
+| `E111` | A `journal` or `ssg` repository does not have exactly one vault (version 1) |
+| `E112` | An `ssg` repository, or in version 1 its vault, is encrypted; a site's content must be plaintext (spec §3.1) |
+| `E113` | `content` does not name a directory of the repository (spec §3.3) |
 
 ### Vault — `E2xx`
 
 | Code | Meaning |
 | --- | --- |
-| `E201` | Plaintext file inside an encrypted vault |
-| `E202` | `fjord.vault.json` is not valid JSON |
+| `E201` | Plaintext file in an encrypted repository or vault |
+| `E202` | `fjord.vault.json` is not valid JSON (version 1) |
 | `E203` | `encryption.tool` is not supported |
-| `E204` | Recipients file named in the manifest is missing |
+| `E204` | Recipients file named in the manifest is missing (version 1) |
 | `E206` | Passphrase recipient present — forbidden by spec §6.2 |
-| `E207` | Nested vault — not permitted in version 1 |
-| `E208` | Encrypted vault is missing its plaintext-guard `.gitignore` |
-| `E209` | Malformed line in the recipients file |
+| `E207` | Nested vault — not permitted (version 1) |
+| `E208` | Encrypted repository or vault is missing its plaintext-guard `.gitignore` |
+| `E209` | Malformed recipient: a line of a version 1 recipients file, or an `encryption.recipient` that is not an age X25519 key |
 
 ### Encryption — `E3xx`
 
 | Code | Meaning |
 | --- | --- |
 | `E301` | age payload is corrupt or unreadable. `fjord verify` checks the header, which needs no key; the body is authenticated when the file is read |
-| `E302` | `.age` file inside a plaintext vault |
+| `E302` | `.age` file in a plaintext vault, or in a plaintext repository's content |
 | `E303` | tar container is malformed: not exactly one regular file, or the entry name contains a path. Reported when a document is read — the archive is inside the ciphertext, so `fjord verify` cannot see it without your key |
 | `E304` | `fileNaming` is `"id"` but the file name is not a valid ULID |
 | `E305` | `container` is `"none"` but `fileNaming` is `"id"` |
-| `E306` | `fileNaming` is `"id"` on a plaintext vault |
+| `E306` | `fileNaming` is `"id"` on a plaintext vault (version 1) |
+| `E307` | `encryption` is neither an object nor `null`, so whether the repository is encrypted cannot be told (spec §3.2) |
+| `E308` | A payload of a version 2 repository names no age X25519 recipient (only a passphrase, SSH or plugin one), so the repository's key cannot open it (spec §6.2) |
 
 ### Documents — `E4xx`
 
@@ -905,11 +927,14 @@ before release, and will never be assigned.
 
 | Code | Meaning |
 | --- | --- |
-| `W601` | Vault on disk is not listed in `fjord.json` |
-| `W602` | Encrypted vault has no recipients — valid, but unwritable |
+| `W601` | Vault on disk is not listed in `fjord.json` (version 1) |
+| `W602` | Encrypted vault has no recipients — valid, but unwritable (version 1) |
 | `W604` | File exceeds 25 MB — Fjord is for documents, not media |
 | `W605` | Path exceeds 240 bytes — may fail to check out on Windows |
 | `W606` | A Doc's `date` is not an RFC 3339 date-time or full-date; tolerated, since other tools write their own forms (spec §8.1) |
+| `W607` | A payload of a version 2 repository is written to further recipients besides an X25519 one: somebody else may be able to read it (spec §6.2) |
+
+Codes marked **(version 1)** are about vaults and are only reported for a version 1 repository. The others hold for both versions.
 
 ### What `--fix` does
 
@@ -926,7 +951,8 @@ untouched. It leaves alone a vault whose own `id` is missing, malformed or
 already listed under another path, because adding it would trade a warning
 for an error. It changes nothing else and commits nothing: `git diff
 fjord.json` shows what it did, and a second run reports `nothing to repair`.
-It refuses to write to a repository made by a newer version of Fjord.
+It refuses to write to a repository of a format version this build does not write, version 2 included, which has no
+vault list to repair.
 
 It does **not** rename or move anything to resolve a case collision, delete
 or relocate plaintext found in an encrypted vault, merge duplicate ids,
@@ -947,8 +973,8 @@ a Doc, or edit the file to promote one.
 Spec §10 asks a client to declare which levels it implements. This build
 declares **L0 through L3**: it reads and writes plaintext vaults, and reads
 and writes encrypted ones. The declaration is published in
-`fjord verify --json` as `conformance`, and a repository made by a newer
-version of Fjord is read-only whatever it says.
+`fjord verify --json` as `conformance`, and a repository of a format version
+newer than this build writes (version 2 today) is read-only whatever it says.
 
 One limit on L3: spec §6.2 lets a vault list SSH recipients and requires
 every file to be encrypted to *all* recipients. This build links no RSA

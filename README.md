@@ -11,6 +11,11 @@ This repository holds the specification, the reference implementation, and the
 clients and integrations built on it, so that a change to the format and the
 code that implements it is one commit.
 
+The specification is at **version 2**, where a repository is encrypted as a whole
+to one key, or not at all. The tools still write version 1 (repositories of
+vaults), which the specification keeps in an appendix; `fjord verify` checks both.
+The move is planned in [workstream 0004](docs/workstreams/0004-one-repository-one-key.md).
+
 ## What is here
 
 | Component | What it is | Status | Install |
