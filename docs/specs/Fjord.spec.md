@@ -852,27 +852,44 @@ how many devices or people can read it.
 A migration:
 
 - MUST be at the user's explicit request, MUST be one commit, and MUST refuse
-  while a checkout exists.
+  while a checkout exists or while a file in an encrypted vault is in the clear.
 - MUST keep every Doc's `id`, so that references to it survive.
 - MUST NOT lose unknown fields of either manifest (§10.1). A field of a vault
   manifest with no place of its own goes into `fjord.json`, unless a field of
-  that name is already there, in which case the client says so.
-- MUST NOT remove anything whose content is not first written elsewhere, and
-  MUST confirm that each payload it re-encrypts decrypts to the same bytes
+  that name is there already or has a meaning in version 2, in which case the
+  client says so.
+- MUST NOT remove anything whose content is not first written elsewhere, except
+  a vault's own files once the result no longer needs them: its manifest, its
+  recipients file, and a guard to which no rule has been added.
+- MUST confirm that each payload it re-encrypts decrypts to the same bytes
   before the old one goes (§6.6 rule 8).
+- MUST say which keys, besides the chosen one, the vaults were written to: they
+  open nothing written from then on, and still open every version in the
+  history (§11.4).
 
-A repository with **one vault** is migrated in place: the vault's `encryption`
-becomes the repository's, with the recipients file replaced by one
-`recipient` and `fileNaming` moved into it; `content` names the vault's
-directory; the guard moves to the root as §6.5 writes it; and the vault
-manifest and recipients file go. Payloads written to several recipients, or to
-a recipient other than the one chosen, are encrypted again to it.
+A vault that **holds no files** besides its own (its manifest, its
+`.gitignore` and its recipients file) counts for nothing: those of its files
+that are version 1's go, and its other fields move as above. When no vault
+holds files, an encrypted one among them is the repository's, so that what was
+meant to be private stays so.
 
-A repository with **several vaults**, or whose encrypted vault has files
-outside it that version 2 would not allow in the clear, is not migrated in
-place. A client says which vaults would become which repositories, and splits
-them only on explicit confirmation, leaving the original's history where it
-is.
+A repository with **one vault** that holds files is migrated in place: the
+vault's `encryption` becomes the repository's, with the recipients file
+replaced by one `recipient` and `fileNaming` moved into it; `content` names the
+vault's directory; the guard moves to the root as §6.5 writes it; and the vault
+manifest and recipients file go. Git keeps no empty folder, so where the vault
+holds nothing, an encrypted repository names no `content` and a plaintext one
+keeps an empty `.gitkeep` there. Payloads written to several recipients, or to
+a recipient other than the one chosen, are encrypted again to it. A guard to
+which a person added rules is not removed: the migration is refused until what
+they say is kept elsewhere. A site whose vault is encrypted is not migrated
+(§3.1).
+
+A repository with **several vaults** that hold files, or whose encrypted vault
+has files outside it that version 2 would not allow in the clear, is not
+migrated in place. A client says which vaults would become which repositories,
+and makes them only on explicit confirmation, each with its vault's files at
+their paths from the vault, leaving the original and its history as they are.
 
 ---
 

@@ -22,7 +22,7 @@ pub const VERSION: u32 = 2;
 /// The plaintext guard of an encrypted repository: spec §6.5's `.gitignore`, with a comment saying why.
 pub const GUARD: &str = include_str!("../../templates/v2/guard.gitignore");
 
-const GITATTRIBUTES: &str = include_str!("../../templates/v2/gitattributes");
+pub(crate) const GITATTRIBUTES: &str = include_str!("../../templates/v2/gitattributes");
 const README: &str = include_str!("../../templates/v2/README.md");
 const JOURNAL_README: &str = include_str!("../../templates/v2/README-journal.md");
 const SITE_README: &str = include_str!("../../templates/v2/README-ssg.md");
@@ -108,6 +108,19 @@ pub(crate) fn is_recipient(recipient: &str) -> bool {
         && crate::manifest::classify_recipient(recipient)
             == Some(crate::manifest::RecipientKind::X25519);
     shaped
+}
+
+/// The `README.md` of a new drive or journal, saying whether it is encrypted.
+pub(crate) fn readme(journal: bool, encrypted: bool) -> String {
+    let (readme, section) = if journal {
+        (JOURNAL_README, ENCRYPTED_JOURNAL)
+    } else {
+        (README, ENCRYPTED)
+    };
+    readme.replace(
+        "{{encryption}}",
+        if encrypted { section } else { PLAINTEXT },
+    )
 }
 
 /// The `encryption` object of spec §3.2 for `recipient`. A journal names its files by id inside a tar container, so that no
@@ -226,13 +239,7 @@ pub fn plan_new_with(new: &NewRepository, origin: &Origin) -> Result<Plan, PlanE
                 ".gitignore",
                 if encrypted { GUARD } else { GITIGNORE },
             ));
-            let (readme, section) = if journal {
-                (JOURNAL_README, ENCRYPTED_JOURNAL)
-            } else {
-                (README, ENCRYPTED)
-            };
-            let section = if encrypted { section } else { PLAINTEXT };
-            files.push(file("README.md", readme.replace("{{encryption}}", section)));
+            files.push(file("README.md", readme(journal, encrypted)));
             if !encrypted && !journal {
                 files.push(file(
                     "welcome.md",

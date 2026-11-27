@@ -1,6 +1,6 @@
 # Workstream 0004 — One repository, one key
 
-**Status:** ⏳ Leg 1 in progress (P21, P22 done)\
+**Status:** ⏳ Leg 1 in progress (P21–P23 done)\
 **Date:** November 2026\
 **Author:** Claude Code, from a design conversation with the owner (2026-11-27)\
 **Goal owner:** the repository's owner (kasunben)\
@@ -102,8 +102,9 @@ before anyone's repository can be version 2, and is cheapest to prove on the CLI
 - P21 added version 2 beside version 1 so that nothing broke: the writers still write version 1 (`FORMAT_VERSION`), and version 2 fixtures are in
   `tests/fixtures/v2/`. P24 carries the flip: rebuild `conforming/`, move version 1's fixtures to `v1/`, and decide whether the vault codes are
   retired (then into the explained gaps in `diagnostics.rs`, with the CLI README saying why, or `readme_diagnostics.rs` fails).
-- Migration cases to add by P23, among the version 1 fixtures: several recipients, several vaults, a vault below the root, files outside a vault,
-  `fileNaming: "id"`, a checkout in progress.
+- P23's migration cases (several recipients, a key not listed, `fileNaming: "id"`, armor, a vault below the root, several vaults, files outside one)
+  are made at test time with fresh keys, never committed. Its leg-1 gate case: a drive as `fjord init` made it, with `Private` empty, migrates in
+  place.
 - `vault.rs` is where most of the removal is; `listing.rs`'s discovery from a listing must stay in the pure subset (`cargo check -p fjord-core
   --no-default-features --target wasm32-unknown-unknown`).
 - The cross-validation with the reference `age` binary is the most important test in the repository (AGENTS.md); it must pass with one recipient
@@ -215,3 +216,4 @@ exception or a fix before any release says it.
 | 0.2 | 2026-11-27 | RFC 0005 accepted by the owner; leg 1 may start |
 | 0.3 | 2026-11-27 | P21 done, additively (version 2 read beside version 1; the flip of fixtures, codes and schema moved to P24). Tasks are committed straight to `develop`, at the owner's request |
 | 0.4 | 2026-11-27 | P22 done: the version 2 planners and writer. The checkout and sync's merge, which are the command-line tool's, split into P27, before P24 |
+| 0.5 | 2026-11-27 | P23 done: the migration plan. The spec's A.8 now says an empty vault counts for nothing |

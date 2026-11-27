@@ -17,7 +17,8 @@ fjord-core = "0.3"
   is reported and left alone.
 - **Two format versions.** `verify` checks a version 2 repository (one `fjord.json`, spec §2–§12) and a version 1 repository of vaults
   (Appendix A); `NEWEST_READABLE_VERSION` is what is read. `scaffold::v2`, `adopt::v2` and `store::Writer` plan and write version 2; the
-  command-line tool and the module still write version 1 (`FORMAT_VERSION`) until they move to them.
+  command-line tool and the module still write version 1 (`FORMAT_VERSION`) until they move to them. `migrate` plans moving a
+  version 1 repository to version 2.
 - **Rust 1.89 or newer.**
 
 Licence: MPL-2.0. The repository, the specification (CC0), the conformance fixtures every client must pass, and the issue tracker are at <https://github.com/sovereignfs/fjord>.

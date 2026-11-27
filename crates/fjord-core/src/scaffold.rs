@@ -134,7 +134,7 @@ pub struct Settings {
 }
 
 /// One file to create, with its contents.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedFile {
     /// Repository-relative, with forward slashes.
     pub path: String,

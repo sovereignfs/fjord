@@ -4,7 +4,7 @@ The detail of the tasks in this part of [`clients/web/ROADMAP.md`](../../clients
 in `fjord-core`, the CLI and `fjord-wasm` they need. The design is [RFC 0005](../rfcs/0005-repository-encryption-on-the-suite-model.md), with the owner's
 nine decisions of 2026-11-27; the order of work, leg by leg, is [workstream 0004](../workstreams/0004-one-repository-one-key.md).
 
-**Status:** planned on 2026-11-27; P21 and P22 done.
+**Status:** planned on 2026-11-27; P21, P22 and P23 done.
 
 ## What the phase promises, and what it does not
 
@@ -132,21 +132,47 @@ pure subset still builds for `wasm32-unknown-unknown`.
 
 ### P23 `fjord-core`: the migration plan
 
-**Status:** 📋 Planned
+**Status:** ✅ Done
 
 **Design:** RFC 0005 §8; spec Appendix A.8
 
 (The version 1 fixtures are `tests/fixtures/` outside `v2/` until P24 moves them to `v1/`; this task adds the migration cases among them.)
 
-`migrate.rs`, in the pure subset: given a version 1 listing and its manifests, a plan. One vault (any kind): its manifest folded into `fjord.json`
-(`encryption`, `fileNaming`, `content` = its path), its guard to the root, its recipients file removed, every payload re-encrypted to the one key when
-the vault listed more than one recipient (the plan says which; the caller decrypts and encrypts). Several vaults, or plaintext files outside the one
-vault: no plan in place, but a proposed split (which vault becomes which repository) that the caller shows and runs only on confirmation. Doc ids are
-untouched. A repository in a checkout is refused.
+`migrate.rs`, in the pure subset: given a version 1 listing and its manifests, a plan. One vault with files (any kind): its manifest folded into
+`fjord.json` (`encryption`, `fileNaming`, `content` = its path), its guard to the root, its recipients file removed, every payload confirmed or
+re-encrypted to the one key (the plan lists them; the caller decrypts and encrypts). Several vaults with files, or an encrypted one with files
+outside it that version 2 would not allow in the clear: no plan in place, but a proposed split (which vault becomes which repository) that the caller
+shows and runs only on confirmation. Doc ids are untouched. A repository in a checkout is refused.
 
 **Accepts when:** every fixture under `tests/fixtures/v1/` gets the plan the test expects; a plan, applied, leaves a version 2 repository that verifies
 clean and in which every file decrypts with the one identity to the bytes it had; nothing in the plan deletes a file whose contents are not written
 elsewhere first.
+
+- **Done as:**
+  - **`migrate::plan`** (pure): an in-place plan (the root guard, the merge guard, a `.gitkeep`, the payloads, the new `fjord.json`, the removals,
+    applied in that order), or a split into one repository per vault with files (new `fjord.json`, `.gitattributes`, `.gitignore`, `README.md` from
+    the version 2 templates, copies and payloads), leaving the original untouched. `texts_needed` says what to read; the caller says whether a
+    checkout is under way, since a listing leaves out `.fjord/`.
+  - **`migrate::reseal`** (with `crypto`): a payload is kept byte for byte only if its header names one X25519 recipient **and** it opens with the
+    chosen key alone (`crypto::identity_for`); otherwise it is decrypted with any identity that opens it, encrypted to the chosen key, and checked
+    to open to the same bytes. Neither the recipients file nor the header says whose key a payload is for.
+  - **Decided** (spec A.8 amended with the code): a vault with no files of its own counts for nothing, so a drive as `fjord init` made it (`Public`
+    and an empty `Private`) migrates in place; when no vault holds files, an encrypted one is chosen; an empty plaintext vault keeps a `.gitkeep`.
+    Only an encrypted vault with outside files forces a split (the spec's rule, where this task's earlier wording said any plaintext files outside the
+    vault). A guard counts as changed only if it says a rule the version 1 guard does not; comments are not rules.
+  - **The listing is every file on disk** but git's and `.fjord/`'s, ignored ones too (a host's tree, which has none, for the web): a listing of
+    what git would commit would hide a file in the clear that a vault's guard ignores, and the migration would remove the guard.
+  - **The keys left behind** (listed in the recipients files besides the chosen one) are returned, since they still open the history (§11.4).
+  - **Refused:** not version 1; a checkout; files in the clear in an encrypted vault; `.age` files in a plaintext one; nested vaults; a manifest that
+    cannot be read; encryption settings that are wrong; an encrypted site; a guard with added rules; `content` or `encryption` already in
+    `fjord.json`; no recipient or not an X25519 one; a new repository's name clash, or an id or time that cannot be written.
+  - **What migration does not fix:** a defect in the content carries over to version 2 under its own code (`broken/E304` migrates in place and is
+    still `E304`). A migration refuses only what it would itself lose or expose.
+  - **Tests:** unit tests of the planner; `tests/migrate.rs`, every committed version 1 fixture's plan, and repositories made with the version 1
+    planners and fresh keys migrated step by step, verified as version 2 with nothing to say and read back with the chosen key to the same bytes.
+    Each refusal and the re-encryption rules switched off were caught.
+- **Not here:** `tests/fixtures/v1/`, which P24 makes by moving today's version 1 fixtures; fixtures with real keys (an identity is never committed,
+  so the round trips are made at test time); applying a plan with git, which is `fjord migrate` (P25).
 
 ### P27 CLI: work in a version 2 repository
 
@@ -201,6 +227,11 @@ is the command reference (`readme_commands.rs`), and its "Changed since" section
 `fjord migrate` applies P23's plan, after showing it, in one commit, refusing during a checkout; it asks for the identity when payloads must be
 re-encrypted, and confirms each payload opens before the old one goes (§6.6 (8)). With several vaults it prints the proposed split and runs it only with
 `--split`, each vault becoming a repository in a directory the person names, its history left in the original. `--json` reports the plan.
+
+From P23: it gives the plan the files `verify` walks (every file on disk but `.git/` and `.fjord/`), never `git ls-files`; OS files such as
+`.DS_Store` then count as files in the clear, so it names them and asks for them to be deleted first. It says which keys are left behind and
+what they still open. The plan's order does not by itself keep a migration whole: a run that fails after `fjord.json` becomes version 2 leaves
+version 1's recipients file in the clear (`E201`), so a failed run restores the working tree.
 
 **Accepts when:** each `v1/` fixture, copied and migrated, verifies clean as version 2, and every file decrypts with the one identity; an interrupted
 migration leaves the repository either version 1 or version 2, never a mixture; the owner has migrated their own repositories with it (the leg's gate).
@@ -323,6 +354,9 @@ the guard and `fjord.json` not deleted or moved by a call); a file made here dec
 The offer on a version 1 repository: the plan from P26, shown file by file; payloads re-encrypted in the browser to the person's one key when the vault
 had several recipients (opening each with the old IndexedDB identity, or an imported one); one commit, never forced. Several vaults: the proposed split,
 run only on confirmation, each into a new repository the person connects or makes here.
+
+From P23: the plan's listing is the git host's tree, which holds no ignored file, so nothing is hidden from it. The offer names the keys left
+behind and says they still open the history.
 
 **Accepts when:** each `v1/` fixture, on `MemoryProvider` and the git-backed fake, migrates to what the CLI's `fjord migrate` makes; an interruption
 leaves version 1 or version 2, never a mixture; nothing is offered for a repository the token cannot write.

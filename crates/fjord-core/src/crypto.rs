@@ -279,6 +279,21 @@ impl Identities {
     }
 }
 
+/// The identities of an identity file's text that hold exactly the X25519 `recipient`'s secret key: it and no other, so
+/// that whatever they open was written to that key. [`Error::NoIdentities`] when the text has no such key.
+pub fn identity_for(text: &str, recipient: &str) -> Result<Identities, Error> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_secret_key(line))
+        .find(|line| {
+            line.parse::<age::x25519::Identity>()
+                .is_ok_and(|identity| identity.to_public().to_string() == recipient)
+        })
+        .ok_or(Error::NoIdentities)?;
+    parse_identities(line)
+}
+
 /// The public keys of the X25519 secret keys in an identity file's text.
 fn x25519_public_keys(text: &str) -> Vec<String> {
     text.lines()
@@ -841,6 +856,20 @@ mod tests {
         assert!(identities.holds(&second.recipient));
         assert!(!identities.holds(&stranger.recipient));
         assert!(!identities.holds(""));
+    }
+
+    #[test]
+    fn the_identity_for_a_recipient_holds_it_and_no_other() {
+        let first = generate_identity();
+        let second = generate_identity();
+        let file = format!("{}\n{}\n", first.secret.as_str(), second.secret.as_str());
+        let own = identity_for(&file, &second.recipient).expect("own");
+        assert_eq!(own.len(), 1);
+        assert!(own.holds(&second.recipient) && !own.holds(&first.recipient));
+        assert!(matches!(
+            identity_for(&file, &generate_identity().recipient),
+            Err(Error::NoIdentities)
+        ));
     }
 
     #[test]

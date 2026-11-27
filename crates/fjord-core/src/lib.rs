@@ -42,6 +42,7 @@ pub mod journal;
 pub mod listing;
 pub mod manifest;
 pub mod merge;
+pub mod migrate;
 pub mod naming;
 pub mod path;
 pub mod scaffold;
