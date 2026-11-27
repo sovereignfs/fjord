@@ -325,6 +325,27 @@ impl Git {
         self.run_bytes(&["show", &format!(":{stage}:{path}")]).ok()
     }
 
+    /// A file as `revision` has it, or `None` when it has none.
+    pub fn show(&self, revision: &str, path: &str) -> Option<Vec<u8>> {
+        self.run_bytes(&["show", &format!("{revision}:{path}")])
+            .ok()
+    }
+
+    /// The commit two revisions last had in common.
+    pub fn merge_base(&self, one: &str, other: &str) -> Result<String> {
+        self.run_line(&["merge-base", one, other])
+    }
+
+    /// The paths that differ between two revisions, a rename as both its names.
+    pub fn changed_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let output = self.run(&["diff", "--name-only", "--no-renames", "-z", from, to])?;
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
     /// `git merge-file`: a real three-way merge, by the same algorithm git
     /// itself uses.
     ///

@@ -27,22 +27,25 @@
 //! half-resolved state to everyone else is not an improvement.
 
 use crate::cli::{ExitCode, GlobalArgs, SyncArgs};
-use crate::cmd::{ensure_writable, find_root, plural, Style};
+use crate::cmd::{find_root, open_for_writing, plural, Sealer, Style, Writable};
 use crate::git::{Git, MergeOutcome};
 use anyhow::{Context, Result};
 use fjord_core::crypto::Identities;
-use fjord_core::store::Loaded;
+use fjord_core::repository::Repository;
+use fjord_core::store::{Layout, Loaded};
 use fjord_core::vault::{self, Vault};
-use fjord_core::{crypto, doc, merge, scalar, store};
+use fjord_core::{crypto, doc, merge, scaffold, scalar, store};
 use std::io::Write;
 use std::path::Path;
 use zeroize::Zeroizing;
 
 pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
-    if let Some(code) = ensure_writable(&root)? {
-        return Ok(code);
-    }
+    let repository = match open_for_writing(&root)? {
+        Ok(Writable::Repository(repository)) => Some(repository),
+        Ok(Writable::Vaults) => None,
+        Err(code) => return Ok(code),
+    };
 
     let git = Git::new(&root);
     if !git.is_repository() {
@@ -61,6 +64,18 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
              (`git status` shows what is left), or undo it with `git merge --abort`, then run `fjord sync` again. Nothing \
              was changed",
         ));
+    }
+
+    // §9: without this, git merges two armoured payloads as text and writes one that opens to nothing.
+    if repository.as_deref().is_some_and(Repository::is_encrypted) {
+        let attributes = std::fs::read_to_string(root.join(".gitattributes")).ok();
+        if scaffold::merge_guard_added(attributes.as_deref()).is_some() {
+            return Ok(crate::cmd::usage(format!(
+                ".gitattributes does not keep git from merging encrypted files. Add the line `{}` to it, then run \
+                 `fjord sync` again. Nothing was changed",
+                scaffold::MERGE_GUARD
+            )));
+        }
     }
 
     // Before anything is staged: `sync` commits the whole working tree, and
@@ -113,44 +128,45 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
             return finish_without_pulling(&git, &tracking, args, global, &style);
         }
 
-        match git.merge_no_commit(upstream)? {
-            MergeOutcome::UpToDate => {}
-            MergeOutcome::Clean => {
-                if git.merge_in_progress() {
-                    git.commit_merge("Merge remote changes")?;
-                }
-            }
-            MergeOutcome::Conflicted(paths) => {
-                let identities = crate::cmd::load_identities(global).ok();
-                for path in &paths {
-                    let outcome = match resolve(&root, &git, path, identities.as_ref()) {
-                        Ok(outcome) => outcome,
-                        // Never left half done: the next sync would commit what this one left.
-                        Err(error) => {
-                            git.merge_abort().with_context(|| {
-                                format!("could not resolve {path} ({error:#}), nor undo the merge")
-                            })?;
-                            return Err(error.context(format!(
-                                "could not resolve {path}. The merge was undone: your files are as you committed them, \
-                                 theirs are on the remote, and nothing was pushed"
-                            )));
+        let paths = match git.merge_no_commit(upstream)? {
+            MergeOutcome::Conflicted(paths) => paths,
+            MergeOutcome::Clean | MergeOutcome::UpToDate => Vec::new(),
+        };
+        // A fast-forward, or nothing to pull, leaves no merge to finish.
+        if git.merge_in_progress() {
+            let finished = match &repository {
+                Some(_) => crate::cmd::sync_repository::finish(&root, &git, &paths, global),
+                None => finish_vaults(&root, &git, &paths, global),
+            };
+            // Never left half done: the next sync would commit what this one left.
+            let abort = |why: &str| {
+                git.merge_abort()
+                    .with_context(|| format!("{why}, and the merge could not be undone"))
+            };
+            match finished {
+                Ok(Merged::Committed(outcomes)) => {
+                    for (path, outcome) in outcomes {
+                        match &outcome {
+                            Outcome::BothKept { .. } => conflicts.push((path, outcome)),
+                            _ => resolved.push((path, outcome)),
                         }
-                    };
-                    match &outcome {
-                        Outcome::BothKept { .. } => conflicts.push((path.clone(), outcome)),
-                        _ => resolved.push((path.clone(), outcome)),
                     }
                 }
-
-                let summary = if conflicts.is_empty() {
-                    "Merge remote changes".to_string()
-                } else {
-                    format!(
-                        "Merge remote changes, {} unresolved",
-                        plural(conflicts.len(), "conflict", "conflicts")
-                    )
-                };
-                git.commit_merge(&summary)?;
+                Ok(Merged::Refused(code)) => {
+                    abort("the merge was refused")?;
+                    eprintln!(
+                        "  The merge was undone: your files are as you committed them, theirs are on the remote, and \
+                         nothing was pushed."
+                    );
+                    return Ok(code);
+                }
+                Err(error) => {
+                    abort(&format!("{error:#}"))?;
+                    return Err(error.context(
+                        "the merge could not be finished. It was undone: your files are as you committed them, theirs \
+                         are on the remote, and nothing was pushed",
+                    ));
+                }
             }
         }
     }
@@ -181,6 +197,47 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
 
     push(&git, &tracking, committed_locally, global, &style)?;
     Ok(ExitCode::Ok)
+}
+
+/// How a merge ended.
+pub(crate) enum Merged {
+    Committed(Vec<(String, Outcome)>),
+    /// It must not be committed; the reason has been said.
+    Refused(ExitCode),
+}
+
+/// Resolve what git would not merge in a version 1 repository, vault by vault, and commit the merge.
+fn finish_vaults(root: &Path, git: &Git, paths: &[String], global: &GlobalArgs) -> Result<Merged> {
+    let identities = match paths.is_empty() {
+        true => None,
+        false => crate::cmd::load_identities(global).ok(),
+    };
+    let mut outcomes = Vec::new();
+    for path in paths {
+        let vault = vault::containing(root, path).context("could not read the vault")?;
+        let codec = match &vault {
+            Some(vault) => Codec::Vault {
+                vault,
+                identities: identities.as_ref(),
+            },
+            None => Codec::Plain,
+        };
+        let outcome = resolve(root, git, path, &codec)
+            .with_context(|| format!("could not resolve {path}"))?;
+        outcomes.push((path.clone(), outcome));
+    }
+    let unresolved = outcomes
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::BothKept { .. }))
+        .count();
+    git.commit_merge(&match unresolved {
+        0 => "Merge remote changes".to_string(),
+        count => format!(
+            "Merge remote changes, {} unresolved",
+            plural(count, "conflict", "conflicts")
+        ),
+    })?;
+    Ok(Merged::Committed(outcomes))
 }
 
 /// Where this repository syncs to.
@@ -301,9 +358,9 @@ fn finish_without_pulling(
     Ok(ExitCode::Ok)
 }
 
-/// What became of one conflicted path.
+/// What became of one path of a merge.
 #[derive(Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// Merged by decrypting both sides and their base.
     Merged,
     /// Unmergeable. Both versions survive on disk. Invariant 5, §9.1.
@@ -313,9 +370,11 @@ enum Outcome {
     KeptSurvivor { which: &'static str },
     /// Both sides deleted it, so there is nothing to preserve.
     AcceptedDeletion,
+    /// Encrypted again to the repository's new key.
+    Resealed,
 }
 
-fn resolve(root: &Path, git: &Git, path: &str, identities: Option<&Identities>) -> Result<Outcome> {
+pub(crate) fn resolve(root: &Path, git: &Git, path: &str, codec: &Codec<'_>) -> Result<Outcome> {
     let base = git.stage(1, path);
     let ours = git.stage(2, path);
     let theirs = git.stage(3, path);
@@ -341,33 +400,52 @@ fn resolve(root: &Path, git: &Git, path: &str, identities: Option<&Identities>) 
             git.add_path(path)?;
             Ok(Outcome::KeptSurvivor { which: "theirs" })
         }
-        (Some(ours), Some(theirs)) => merge_both(root, git, path, base, &ours, &theirs, identities),
+        (Some(ours), Some(theirs)) => merge_both(root, git, path, base, &ours, &theirs, codec),
     }
 }
 
-/// How a conflicted file is opened and written back: as its vault lays documents down (spec §6.4, §7), or as it is when it
-/// is in no vault.
-struct Codec<'a> {
-    vault: Option<&'a Vault>,
-    identities: Option<&'a Identities>,
+/// How a conflicted file is opened and written back.
+pub(crate) enum Codec<'a> {
+    /// As it is: a plaintext file, or one the format keeps in the clear.
+    Plain,
+    /// As a version 1 vault lays documents down (Appendix A.3).
+    Vault {
+        vault: &'a Vault,
+        identities: Option<&'a Identities>,
+    },
+    /// A payload of an encrypted version 2 repository, written to its recipient (§6.2). No sealer: none of the
+    /// identities holds it, and nothing is written.
+    Payload {
+        layout: Layout,
+        sealer: Option<&'a Sealer>,
+        identities: Option<&'a Identities>,
+    },
 }
 
 impl Codec<'_> {
     /// The document inside `stored`, and its name where a container carries one; `None` when it cannot be opened.
     fn open(&self, stored: &[u8]) -> Option<Loaded> {
-        match self.vault {
-            Some(vault) => store::load(vault, stored, self.identities).ok(),
-            None => Some(Loaded {
+        match self {
+            Codec::Plain => Some(Loaded {
                 name: None,
                 plaintext: Zeroizing::new(stored.to_vec()),
             }),
+            Codec::Vault { vault, identities } => store::load(vault, stored, *identities).ok(),
+            Codec::Payload {
+                layout, identities, ..
+            } => layout.load(stored, *identities).ok(),
         }
+    }
+
+    /// Whether a merged document could be written back at all.
+    fn writes(&self) -> bool {
+        !matches!(self, Codec::Payload { sealer: None, .. })
     }
 
     /// The bytes that go on disk for a document named `name`.
     fn seal(&self, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        match self.vault {
-            Some(vault) if vault.is_encrypted() => {
+        match self {
+            Codec::Vault { vault, .. } if vault.is_encrypted() => {
                 let recipients = crypto::parse_recipients(
                     &vault
                         .read_recipients()
@@ -376,20 +454,29 @@ impl Codec<'_> {
                 store::store(vault, name, plaintext, Some(&recipients))
                     .context("could not re-encrypt the document")
             }
+            Codec::Payload { sealer, .. } => sealer
+                .context("none of your identities has the repository's key")?
+                .seal(name, plaintext),
             _ => Ok(plaintext.to_vec()),
         }
     }
 
     /// Whether files here are named by their documents' ids (§7.2).
     fn by_id(&self) -> bool {
-        self.vault.is_some_and(store::names_by_id)
+        match self {
+            Codec::Plain => false,
+            Codec::Vault { vault, .. } => store::names_by_id(vault),
+            Codec::Payload { layout, .. } => layout.names_by_id(),
+        }
     }
 
     fn suffix(&self) -> String {
-        self.vault
-            .filter(|vault| vault.is_encrypted())
-            .map(|vault| vault.suffix())
-            .unwrap_or_default()
+        match self {
+            Codec::Plain => String::new(),
+            Codec::Vault { vault, .. } if vault.is_encrypted() => vault.suffix(),
+            Codec::Vault { .. } => String::new(),
+            Codec::Payload { layout, .. } => layout.suffix().to_string(),
+        }
     }
 }
 
@@ -421,14 +508,12 @@ fn merge_both(
     base: Option<Vec<u8>>,
     ours: &[u8],
     theirs: &[u8],
-    identities: Option<&Identities>,
+    codec: &Codec<'_>,
 ) -> Result<Outcome> {
-    let vault = vault::containing(root, path).context("could not read the vault")?;
-    let codec = Codec {
-        vault: vault.as_ref(),
-        identities,
-    };
-    let keep = |reason: &str| keep_both(root, git, path, ours, theirs, &codec, reason);
+    let keep = |reason: &str| keep_both(root, git, path, ours, theirs, codec, reason);
+    if !codec.writes() {
+        return keep("none of your identities has the repository's key, so a merged version could not be written");
+    }
 
     // Open all three sides. §9.1 is explicit that the base is part of
     // this: without it a three-way merge degrades to a two-way one, which
@@ -633,6 +718,11 @@ fn report(
                 "  {} {path} {}",
                 style.dim("−"),
                 style.dim("deleted on both sides")
+            ),
+            Outcome::Resealed => println!(
+                "  {} {path} {}",
+                style.warning("⚠"),
+                style.dim("encrypted again to the repository's new key")
             ),
             Outcome::BothKept { .. } => {}
         }

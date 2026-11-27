@@ -673,11 +673,11 @@ fn a_newer_repository_is_never_synced() {
     let world = world();
     let manifest = world.first.join("fjord.json");
     let contents = std::fs::read_to_string(&manifest).expect("read");
-    std::fs::write(&manifest, contents.replace("\"fjord\": 1", "\"fjord\": 2")).expect("write");
+    std::fs::write(&manifest, contents.replace("\"fjord\": 1", "\"fjord\": 3")).expect("write");
 
     let synced = world.first(&["sync"]);
     assert_eq!(code(&synced), 2);
-    assert!(err(&synced).contains("version 2"), "{}", err(&synced));
+    assert!(err(&synced).contains("version 3"), "{}", err(&synced));
 }
 
 // --- A merge is never half done (invariant 5) ------------------------------

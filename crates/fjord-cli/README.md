@@ -118,8 +118,8 @@ Each command has its own section below. Every command takes the options listed u
 ### Version 2 repositories
 
 A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
-§2, §6). The commands are moving to it one by one: `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt` and
-`decrypt` work in it. The others still refuse to write it.
+§2, §6). The commands are moving to it one by one: `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt`,
+`decrypt` and `sync` work in it. The others still refuse to write it.
 
 Writing to an encrypted one needs your identity (`--identity`, or `~/.config/fjord/identity.txt`), holding the repository's
 recipient: what is written can then be read back, and is written to no other key. A commit Fjord makes there refuses while
@@ -651,6 +651,19 @@ a conflict and drop the other. Finish it, or `git merge --abort`, and run `sync`
 | --- | --- |
 | `--no-push` | Commit and pull, but do not push. |
 | `--message <text>` | Commit message for local changes. Defaults to "Sync local changes". |
+
+In a [version 2 repository](#version-2-repositories) a merged document is encrypted to the recipient of the **merged**
+`fjord.json`. `sync` refuses an encrypted repository whose `.gitattributes` lets git merge `.age` files, and it undoes the
+merge, committing and pushing nothing, when:
+
+- one side changed whether the repository is encrypted, or to which format version;
+- a file kept in the clear (`fjord.json`, `.gitignore`, `.gitattributes`, the root `README.md`) changed on both sides and does
+  not merge as text (theirs is kept in `.fjord/local/conflicts/`);
+- the key was replaced on one side and none of your identities holds the new one;
+- the merged repository would hold a file in the clear.
+
+Where the key was replaced on one side, what the other side wrote meanwhile is encrypted again to the new one, and `sync`
+says which files.
 
 ### When a merge cannot complete
 

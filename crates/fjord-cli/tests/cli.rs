@@ -230,7 +230,7 @@ fn nothing_writes_to_a_repository_this_build_does_not_write() {
         for (arguments, moved) in [
             (&["verify", "--fix"][..], NOT_YET),
             (&["new", "Notes/idea.md"], MOVED),
-            (&["sync"], NOT_YET),
+            (&["sync"], MOVED),
             (&["rekey", "Stray"], NOT_YET),
             (&["vault", "add", "Extra"], NOT_YET),
             (&["import", "elsewhere", "Stray"], NOT_YET),

@@ -24,6 +24,7 @@ pub mod open;
 pub mod rekey;
 pub mod status;
 pub mod sync;
+pub mod sync_repository;
 pub mod vaults;
 pub mod verify;
 
@@ -352,7 +353,14 @@ pub fn enclosing_repository(path: &Path) -> Option<PathBuf> {
 /// manager or a keyring without ever touching the filesystem — and never
 /// through `argv`, which every process on the machine can read.
 pub fn load_identities(global: &GlobalArgs) -> Result<crypto::Identities> {
-    let (label, text) = match global.identity.as_deref() {
+    let (label, text) = load_identity_text(global)?;
+    crypto::parse_identities(&text).with_context(|| format!("{label} is not a usable identity"))
+}
+
+/// The text [`load_identities`] parses, and where it came from. For a command that has to tell one key of a file from
+/// another. An identity on stdin can be read only once.
+pub fn load_identity_text(global: &GlobalArgs) -> Result<(String, Zeroizing<String>)> {
+    Ok(match global.identity.as_deref() {
         Some(path) if path == Path::new("-") => {
             let mut text = Zeroizing::new(String::new());
             std::io::stdin()
@@ -373,9 +381,7 @@ pub fn load_identities(global: &GlobalArgs) -> Result<crypto::Identities> {
             }
             (path.display().to_string(), read_identity(&path)?)
         }
-    };
-
-    crypto::parse_identities(&text).with_context(|| format!("{label} is not a usable identity"))
+    })
 }
 
 pub(crate) fn read_identity(path: &Path) -> Result<Zeroizing<String>> {
