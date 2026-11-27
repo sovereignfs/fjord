@@ -615,3 +615,75 @@ fn a_missing_document_is_refused() {
 /// Keep `Path` referenced for the helpers above.
 #[allow(dead_code)]
 fn _path(_: &Path) {}
+
+/// §6.4, §7.2: in a vault whose files are named by their ids, the payload holds an archive. The editor gets the document
+/// inside it, and what it saves goes back inside one.
+#[cfg(unix)]
+#[test]
+fn an_id_named_document_is_edited_inside_its_container() {
+    let repo = repo_with_document("# Notes\n");
+    let recipient = std::fs::read_to_string(repo.root.join("Private/recipients.txt"))
+        .expect("recipients")
+        .lines()
+        .find(|line| line.starts_with("age1"))
+        .expect("a recipient")
+        .to_string();
+    let added = repo.run(&[
+        "vault",
+        "add",
+        "Hidden",
+        "--encrypted",
+        "--id-naming",
+        "--recipient",
+        &recipient,
+    ]);
+    assert_eq!(code(&added), 0, "{}", err(&added));
+    let made = repo.run(&["new", "Hidden/plan", "--no-edit"]);
+    assert_eq!(code(&made), 0, "{}", err(&made));
+    let payload = std::fs::read_dir(repo.root.join("Hidden"))
+        .expect("read")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .find(|name| name.ends_with(".age"))
+        .map(|name| format!("Hidden/{name}"))
+        .expect("a payload");
+
+    let seen = repo.temp.path().join("seen");
+    let editor = editor_script(
+        &repo,
+        "append.sh",
+        &format!(
+            "cp \"$1\" '{}'\nbasename \"$1\" >> '{0}.name'\necho 'an added line' >> \"$1\"",
+            seen.display()
+        ),
+    );
+    let opened = repo.run(&["open", &payload, "--editor", &editor.to_string_lossy()]);
+    assert_eq!(code(&opened), 0, "{}{}", out(&opened), err(&opened));
+
+    let shown = std::fs::read(&seen).expect("what the editor saw");
+    assert!(
+        shown.starts_with(b"---\n"),
+        "the editor was not given the document: {:?}",
+        String::from_utf8_lossy(&shown[..shown.len().min(40)])
+    );
+    let name = std::fs::read_to_string(repo.temp.path().join("seen.name")).expect("its name");
+    assert!(name.trim().ends_with("-plan.md"), "{name}");
+
+    let read = repo.run(&["decrypt", &payload]);
+    assert_eq!(code(&read), 0, "{}", err(&read));
+    assert!(out(&read).ends_with("an added line\n"), "{}", out(&read));
+    // The name is still in the container: a checkout writes the file under it.
+    let checked_out = repo.run(&["decrypt", "Hidden"]);
+    assert_eq!(code(&checked_out), 0, "{}", err(&checked_out));
+    assert!(repo.root.join("Hidden/plan.md").is_file());
+    assert!(
+        repo.scratch_files().is_empty(),
+        "{:?}",
+        repo.scratch_files()
+    );
+}

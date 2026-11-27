@@ -620,13 +620,18 @@ The command exits `1` and **does not push**: everyone else would otherwise
 inherit a conflict only you can resolve. Read both with `fjord decrypt` or
 `fjord open`, fold them together, and delete the one you do not want.
 
-Three cases take this path rather than merging:
+Four cases take this path rather than merging:
 
 - Both sides changed the same lines.
 - The document is not text — a PDF has no lines to merge, and merging it as
-  text would corrupt it.
+  text would corrupt it. Text with a NUL byte in it counts as not text.
+- In a vault whose files are named by their ids, both sides renamed the
+  document, each differently.
 - No identity of yours decrypts it, so there is nothing to merge. The two
   ciphertexts are kept as they are.
+
+In a vault whose files are named by their ids, the copy is a payload named by its own new id, and the name inside it says
+it is the conflicting copy (`plan.conflict-8YX194D6.md`).
 
 A file deleted on one side and changed on the other keeps the changed
 version, since a deletion cannot be preserved as a file.

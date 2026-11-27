@@ -31,8 +31,9 @@ use crate::cmd::{ensure_writable, find_root, plural, Style};
 use crate::git::{Git, MergeOutcome};
 use anyhow::{Context, Result};
 use fjord_core::crypto::Identities;
+use fjord_core::store::Loaded;
 use fjord_core::vault::{self, Vault};
-use fjord_core::{crypto, doc, merge, scalar};
+use fjord_core::{crypto, doc, merge, scalar, store};
 use std::io::Write;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -344,7 +345,75 @@ fn resolve(root: &Path, git: &Git, path: &str, identities: Option<&Identities>) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How a conflicted file is opened and written back: as its vault lays documents down (spec §6.4, §7), or as it is when it
+/// is in no vault.
+struct Codec<'a> {
+    vault: Option<&'a Vault>,
+    identities: Option<&'a Identities>,
+}
+
+impl Codec<'_> {
+    /// The document inside `stored`, and its name where a container carries one; `None` when it cannot be opened.
+    fn open(&self, stored: &[u8]) -> Option<Loaded> {
+        match self.vault {
+            Some(vault) => store::load(vault, stored, self.identities).ok(),
+            None => Some(Loaded {
+                name: None,
+                plaintext: Zeroizing::new(stored.to_vec()),
+            }),
+        }
+    }
+
+    /// The bytes that go on disk for a document named `name`.
+    fn seal(&self, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self.vault {
+            Some(vault) if vault.is_encrypted() => {
+                let recipients = crypto::parse_recipients(
+                    &vault
+                        .read_recipients()
+                        .context("could not read the recipients file")?,
+                )?;
+                store::store(vault, name, plaintext, Some(&recipients))
+                    .context("could not re-encrypt the document")
+            }
+            _ => Ok(plaintext.to_vec()),
+        }
+    }
+
+    /// Whether files here are named by their documents' ids (§7.2).
+    fn by_id(&self) -> bool {
+        self.vault.is_some_and(store::names_by_id)
+    }
+
+    fn suffix(&self) -> String {
+        self.vault
+            .filter(|vault| vault.is_encrypted())
+            .map(|vault| vault.suffix())
+            .unwrap_or_default()
+    }
+}
+
+/// Text that can be merged line by line. `git merge-file` refuses a file with a NUL byte, valid UTF-8 or not.
+fn is_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0)
+}
+
+/// The name a merged document keeps in its container: the one side that renamed it decides. `None` when both did, apart.
+#[allow(clippy::option_option)]
+fn merged_name<'a>(
+    base: Option<&'a str>,
+    ours: Option<&'a str>,
+    theirs: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    if ours == theirs || theirs == base {
+        Some(ours)
+    } else if ours == base {
+        Some(theirs)
+    } else {
+        None
+    }
+}
+
 fn merge_both(
     root: &Path,
     git: &Git,
@@ -355,115 +424,86 @@ fn merge_both(
     identities: Option<&Identities>,
 ) -> Result<Outcome> {
     let vault = vault::containing(root, path).context("could not read the vault")?;
-    let encrypted = vault.as_ref().map(Vault::is_encrypted).unwrap_or(false);
+    let codec = Codec {
+        vault: vault.as_ref(),
+        identities,
+    };
+    let keep = |reason: &str| keep_both(root, git, path, ours, theirs, &codec, reason);
 
-    // Decrypt all three sides. §9.1 is explicit that the base is part of
+    // Open all three sides. §9.1 is explicit that the base is part of
     // this: without it a three-way merge degrades to a two-way one, which
     // reports a conflict for every line either side touched.
-    let decrypt = |bytes: &[u8]| -> Option<Zeroizing<Vec<u8>>> {
-        if !encrypted {
-            return Some(Zeroizing::new(bytes.to_vec()));
-        }
-        let identities = identities?;
-        crypto::decrypt(bytes, identities).ok()
-    };
-
-    let ours_text = decrypt(ours);
-    let theirs_text = decrypt(theirs);
-    let base_text = match &base {
-        Some(base) => decrypt(base),
+    let ours_open = codec.open(ours);
+    let theirs_open = codec.open(theirs);
+    let base_open = match &base {
+        Some(base) => codec.open(base),
         // A file added on both sides has no base. An empty one is correct:
         // every line is then an addition from both sides.
-        None => Some(Zeroizing::new(Vec::new())),
+        None => Some(Loaded {
+            name: None,
+            plaintext: Zeroizing::new(Vec::new()),
+        }),
     };
-
-    let (ours_text, theirs_text, base_text) = match (ours_text, theirs_text, base_text) {
-        (Some(ours), Some(theirs), Some(base)) => (ours, theirs, base),
-        _ => {
-            return keep_both(
-                root,
-                git,
-                path,
-                ours,
-                theirs,
-                vault.as_ref(),
-                identities,
-                "no identity of yours decrypts this document",
-            )
-        }
+    let (Some(ours_open), Some(theirs_open), Some(base_open)) = (ours_open, theirs_open, base_open)
+    else {
+        return keep(
+            "no identity of yours decrypts this document, or what is inside it cannot be read",
+        );
     };
 
     // `git merge-file` merges text. A PDF or a spreadsheet has no lines to
     // merge, and pretending otherwise would corrupt it.
-    if std::str::from_utf8(&ours_text).is_err() || std::str::from_utf8(&theirs_text).is_err() {
-        return keep_both(
-            root,
-            git,
-            path,
-            ours,
-            theirs,
-            vault.as_ref(),
-            identities,
-            "not a text document, so there are no lines to merge",
-        );
+    let sides = [&ours_open, &theirs_open, &base_open];
+    if !sides.iter().all(|side| is_text(&side.plaintext)) {
+        return keep("not a text document, so there are no lines to merge");
     }
+    let Some(name) = merged_name(
+        base_open.name.as_deref(),
+        ours_open.name.as_deref(),
+        theirs_open.name.as_deref(),
+    ) else {
+        return keep("both sides renamed it, each differently");
+    };
 
     // Plaintext lives outside the repository, as everywhere else.
     let workspace = tempfile::tempdir().context("could not create a merge workspace")?;
     let ours_file = workspace.path().join("ours");
     let base_file = workspace.path().join("base");
     let theirs_file = workspace.path().join("theirs");
-    write_private(&ours_file, &ours_text)?;
-    write_private(&base_file, &base_text)?;
-    write_private(&theirs_file, &theirs_text)?;
+    write_private(&ours_file, &ours_open.plaintext)?;
+    write_private(&base_file, &base_open.plaintext)?;
+    write_private(&theirs_file, &theirs_open.plaintext)?;
 
     let clean = git.merge_file(&ours_file, &base_file, &theirs_file)?;
     if !clean {
-        return keep_both(
-            root,
-            git,
-            path,
-            ours,
-            theirs,
-            vault.as_ref(),
-            identities,
-            "both sides changed the same lines",
-        );
+        return keep("both sides changed the same lines");
     }
 
     // `merge-file` wrote the result into the `ours` file.
     let merged =
         Zeroizing::new(std::fs::read(&ours_file).context("could not read the merged document")?);
-
-    let bytes = match (&vault, encrypted) {
-        (Some(vault), true) => {
-            let recipients = crypto::parse_recipients(
-                &vault
-                    .read_recipients()
-                    .context("could not read the recipients file")?,
-            )?;
-            crypto::encrypt(&merged, &recipients, vault.armor())
-                .context("could not re-encrypt the merged document")?
-        }
-        _ => merged.to_vec(),
-    };
+    // Without a container the name is the file's own, and nothing reads this.
+    let name = name.unwrap_or_else(|| leaf(path));
+    let bytes = codec.seal(name, &merged)?;
 
     std::fs::write(root.join(path), &bytes).with_context(|| format!("could not write {path}"))?;
     git.add_path(path)?;
     Ok(Outcome::Merged)
 }
 
+fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// Keep ours in place and write theirs alongside it. Spec §9.1,
 /// invariant 5.
-#[allow(clippy::too_many_arguments)]
 fn keep_both(
     root: &Path,
     git: &Git,
     path: &str,
     ours: &[u8],
     theirs: &[u8],
-    vault: Option<&Vault>,
-    identities: Option<&Identities>,
+    codec: &Codec<'_>,
     reason: &str,
 ) -> Result<Outcome> {
     // Ours goes back exactly as it was: the merge attempt must leave no
@@ -472,17 +512,13 @@ fn keep_both(
     git.add_path(path)?;
 
     let id = scalar::new_ulid();
-    let alongside = alongside_path(root, path, vault, &id);
+    let alongside = alongside_path(root, path, codec, &id);
 
     // Theirs becomes a new Doc with a fresh id, so that preserving it does
-    // not create a duplicate id (E401). When the vault is encrypted and we
-    // cannot decrypt, the ciphertext is kept verbatim instead — still both
-    // versions, which is what invariant 5 requires.
-    let encrypted = vault.map(Vault::is_encrypted).unwrap_or(false);
-    let bytes = match rewritten_theirs(theirs, vault, identities, &id, encrypted) {
-        Some(bytes) => bytes,
-        None => theirs.to_vec(),
-    };
+    // not create a duplicate id (E401). When it cannot be opened or written,
+    // the bytes are kept verbatim instead — still both versions, which is
+    // what invariant 5 requires.
+    let bytes = rewritten_theirs(theirs, codec, &id).unwrap_or_else(|| theirs.to_vec());
 
     let destination = root.join(&alongside);
     if let Some(parent) = destination.parent() {
@@ -498,45 +534,37 @@ fn keep_both(
     })
 }
 
-/// Theirs, with a fresh `id` if it is a Doc we can read.
-fn rewritten_theirs(
-    theirs: &[u8],
-    vault: Option<&Vault>,
-    identities: Option<&Identities>,
-    id: &str,
-    encrypted: bool,
-) -> Option<Vec<u8>> {
-    let plaintext = if encrypted {
-        crypto::decrypt(theirs, identities?).ok()?
-    } else {
-        Zeroizing::new(theirs.to_vec())
+/// Theirs, as the copy that is kept: with a fresh `id` if it is a Doc we can read and, where a container carries the name,
+/// under a name that says what it is. `None` when its bytes are to be kept as they are.
+fn rewritten_theirs(theirs: &[u8], codec: &Codec<'_>, id: &str) -> Option<Vec<u8>> {
+    let opened = codec.open(theirs)?;
+    let fresh = std::str::from_utf8(&opened.plaintext)
+        .ok()
+        .and_then(|text| doc::with_fresh_id(text, id));
+    let content: &[u8] = match &fresh {
+        Some(text) => text.as_bytes(),
+        // Nothing in it to change, and no container to rename it in.
+        None if !codec.by_id() => return None,
+        None => &opened.plaintext,
     };
-
-    let text = std::str::from_utf8(&plaintext).ok()?;
-    let rewritten = doc::with_fresh_id(text, id)?;
-
-    if !encrypted {
-        return Some(rewritten.into_bytes());
-    }
-    let vault = vault?;
-    let recipients = crypto::parse_recipients(&vault.read_recipients().ok()?).ok()?;
-    crypto::encrypt(rewritten.as_bytes(), &recipients, vault.armor()).ok()
+    let name = opened.name.as_deref().unwrap_or("document");
+    let name = merge::conflict_copy_path::<&str>(name, "", id, &[]);
+    codec.seal(&name, content).ok()
 }
 
-/// Where the other side is written: beside the original, under a name that
-/// says what it is. The name is `fjord-core`'s (`merge::conflict_copy_path`),
-/// so every client names it alike; this only says what is already in the
-/// folder, so that nothing is overwritten.
-fn alongside_path(root: &Path, path: &str, vault: Option<&Vault>, id: &str) -> String {
-    let suffix = vault
-        .filter(|vault| vault.is_encrypted())
-        .map(|vault| vault.suffix())
-        .unwrap_or_default();
-
-    let folder = match path.rfind('/') {
-        Some(at) => root.join(&path[..at]),
-        None => root.to_path_buf(),
+/// Where the other side is written. Beside the original, under a name that says what it is: the name is `fjord-core`'s
+/// (`merge::conflict_copy_path`), so every client names it alike, and this only says what is already in the folder, so that
+/// nothing is overwritten. Where files are named by their ids it is the copy's own id (§7.2).
+fn alongside_path(root: &Path, path: &str, codec: &Codec<'_>, id: &str) -> String {
+    let suffix = codec.suffix();
+    let (directory, folder) = match path.rfind('/') {
+        Some(at) => (&path[..=at], root.join(&path[..at])),
+        None => ("", root.to_path_buf()),
     };
+    if codec.by_id() {
+        return format!("{directory}{id}{suffix}");
+    }
+
     let existing: Vec<String> = std::fs::read_dir(folder)
         .map(|entries| {
             entries

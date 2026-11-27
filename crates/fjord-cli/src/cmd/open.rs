@@ -40,8 +40,8 @@ use crate::cmd::{
 };
 use crate::git::Git;
 use anyhow::{Context, Result};
-use fjord_core::crypto;
 use fjord_core::vault::{self, Vault};
+use fjord_core::{crypto, store};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -176,14 +176,21 @@ fn open_encrypted(
     let payload = root.join(relative);
     let ciphertext =
         std::fs::read(&payload).with_context(|| format!("could not read {relative}"))?;
-    let plaintext = crypto::decrypt(&ciphertext, &identities)
+    // Through the vault's layout, so that a payload holding an archive (§6.4) is opened to the document inside it.
+    let loaded = store::load(vault, &ciphertext, Some(&identities))
         .with_context(|| format!("could not decrypt {relative}"))?;
+    // The document's name: the archive's where there is one, since the file's is then its id (§7.2).
+    let name = match &loaded.name {
+        Some(name) => name.clone(),
+        None => document_name(relative, &suffix),
+    };
+    let plaintext = loaded.plaintext;
 
     // Outside the repository, owner-only, and named so the editor sees the
     // document's real extension and syntax-highlights it.
     let scratch = tempfile::Builder::new()
         .prefix("fjord-")
-        .suffix(&scratch_suffix(relative, &suffix))
+        .suffix(&format!("-{name}"))
         .tempfile()
         .context("could not create a temporary file for the decrypted document")?;
     let (mut handle, scratch_path) = scratch.into_parts();
@@ -241,7 +248,7 @@ fn open_encrypted(
         return Ok(ExitCode::Ok);
     }
 
-    let ciphertext = crypto::encrypt(&edited, &recipients, vault.armor())
+    let ciphertext = store::store(vault, &name, &edited, Some(&recipients))
         .with_context(|| format!("could not re-encrypt {relative}"))?;
 
     // Write through a temporary file in the same directory, so an
@@ -324,12 +331,11 @@ fn commit(root: &Path, relative: &str) -> Result<()> {
     Ok(())
 }
 
-/// The suffix a scratch file should carry, so an editor recognises the
-/// document's type: `notes.md.age` becomes `…-notes.md`.
-fn scratch_suffix(relative: &str, suffix: &str) -> String {
+/// A payload's own name for its document, `notes.md` for `notes.md.age`. The scratch file ends in it, so that an editor
+/// recognises the document's type.
+fn document_name(relative: &str, suffix: &str) -> String {
     let name = relative.rsplit('/').next().unwrap_or(relative);
-    let stem = name.strip_suffix(suffix).unwrap_or(name);
-    format!("-{stem}")
+    name.strip_suffix(suffix).unwrap_or(name).to_string()
 }
 
 // --- Editors -------------------------------------------------------------
@@ -584,12 +590,12 @@ mod tests {
     #[test]
     fn the_scratch_file_keeps_the_documents_extension() {
         // So the editor highlights it as Markdown rather than as nothing.
-        assert_eq!(scratch_suffix("Private/notes.md.age", ".age"), "-notes.md");
+        assert_eq!(document_name("Private/notes.md.age", ".age"), "notes.md");
         assert_eq!(
-            scratch_suffix("Private/a/b/report.pdf.age", ".age"),
-            "-report.pdf"
+            document_name("Private/a/b/report.pdf.age", ".age"),
+            "report.pdf"
         );
-        assert_eq!(scratch_suffix("notes.md", ".age"), "-notes.md");
+        assert_eq!(document_name("notes.md", ".age"), "notes.md");
     }
 
     #[test]

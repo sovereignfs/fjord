@@ -40,6 +40,11 @@ tagging it.
   resolve a conflict undoes the whole merge. Affects 0.5.0 and earlier: if a sync has failed on you, find the merge it
   finished (`git log --merges`, usually named "Sync local changes"); the version it dropped is in the second parent,
   `git show <commit>^2:<file>`.
+- **`fjord sync` and `fjord open` work in a vault whose files are named by their ids** (`fileNaming: "id"`). `sync` failed on any
+  conflict there, and `open` gave the editor the payload's archive, not the document, and saved an edit without one, which then
+  could not be read as a document. If you edited such a file with `open`, `age -d` on its payload gives your text; git's history
+  holds the version before.
+- **`fjord sync` keeps both versions of a file with a NUL byte in it,** where it failed.
 - **`fjord encrypt <file>`, `fjord decrypt <file> --out` into the repository and `fjord key add|remove` refuse a repository of a
   format version this build does not write**, as the other commands do (spec §10.1). They did not check, and with a vault left in
   such a repository they wrote to it.

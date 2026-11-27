@@ -785,3 +785,166 @@ fn a_resolution_that_fails_is_undone() {
         "1"
     );
 }
+
+/// A file git takes for binary (a NUL byte) is kept both ways, though it reads as UTF-8.
+#[test]
+fn a_file_with_nul_bytes_is_kept_both_ways() {
+    let world = world();
+    std::fs::write(world.first.join("Public/data.txt"), "base\0\n").expect("write");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+    std::fs::write(world.first.join("Public/data.txt"), "first\0\n").expect("write");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    std::fs::write(world.second.join("Public/data.txt"), "second\0\n").expect("write");
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 1, "{}{}", out(&synced), err(&synced));
+    let mut kept: Vec<String> = std::fs::read_dir(world.second.join("Public"))
+        .expect("read")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .map(|path| std::fs::read_to_string(path).expect("read"))
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["first\0\n", "second\0\n"]);
+}
+
+// --- Documents named by id (§7.2) ------------------------------------------
+
+/// A vault whose files are named by their ids, holding one document, in both clones. Returns the payload's path.
+fn id_vault(world: &World) -> String {
+    let recipient = std::fs::read_to_string(world.first.join("Private/recipients.txt"))
+        .expect("recipients")
+        .lines()
+        .find(|line| line.starts_with("age1"))
+        .expect("a recipient")
+        .to_string();
+    let added = world.first(&[
+        "vault",
+        "add",
+        "Hidden",
+        "--encrypted",
+        "--id-naming",
+        "--recipient",
+        &recipient,
+        "--commit",
+    ]);
+    assert_eq!(code(&added), 0, "{}", err(&added));
+    let made = world.first(&["new", "Hidden/plan", "--no-edit"]);
+    assert_eq!(code(&made), 0, "{}", err(&made));
+    edit_in_checkout(world, &world.first, |text| {
+        format!("{text}\nfirst line\nsecond line\nthird line\n")
+    });
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+    let payloads = payloads(&world.second);
+    assert_eq!(payloads.len(), 1);
+    payloads[0].clone()
+}
+
+/// Change `Hidden/plan.md` through a checkout, which wraps and unwraps its container.
+fn edit_in_checkout(world: &World, root: &Path, change: impl Fn(&str) -> String) {
+    let out_ = fjord_in(root, &world.config, &["decrypt", "Hidden"]);
+    assert_eq!(code(&out_), 0, "{}", err(&out_));
+    let plain = root.join("Hidden/plan.md");
+    let text = std::fs::read_to_string(&plain).expect("read");
+    std::fs::write(&plain, change(&text)).expect("write");
+    let back = fjord_in(root, &world.config, &["encrypt", "Hidden"]);
+    assert_eq!(code(&back), 0, "{}", err(&back));
+}
+
+fn payloads(root: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(root.join("Hidden"))
+        .expect("read")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .filter(|name| name.ends_with(".age"))
+        .map(|name| format!("Hidden/{name}"))
+        .collect();
+    found.sort();
+    found
+}
+
+fn decrypted(world: &World, root: &Path, payload: &str) -> String {
+    let output = fjord_in(root, &world.config, &["decrypt", payload]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    out(&output)
+}
+
+#[test]
+fn divergent_edits_to_an_id_named_document_are_merged() {
+    let world = world();
+    let payload = id_vault(&world);
+    edit_in_checkout(&world, &world.first, |text| {
+        text.replace("first line", "first line, edited here")
+    });
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    edit_in_checkout(&world, &world.second, |text| {
+        text.replace("third line", "third line, edited there")
+    });
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 0, "{}{}", out(&synced), err(&synced));
+    assert_eq!(payloads(&world.second), std::slice::from_ref(&payload));
+    let merged = decrypted(&world, &world.second, &payload);
+    assert!(
+        merged.contains("first line, edited here\nsecond line\nthird line, edited there\n"),
+        "{merged}"
+    );
+    // Still inside its container, under its own name.
+    let out_ = fjord_in(&world.second, &world.config, &["decrypt", "Hidden"]);
+    assert_eq!(code(&out_), 0, "{}", err(&out_));
+    assert!(world.second.join("Hidden/plan.md").is_file());
+    assert_eq!(
+        code(&fjord_in(
+            &world.second,
+            &world.config,
+            &["encrypt", "Hidden"]
+        )),
+        0
+    );
+}
+
+#[test]
+fn an_id_named_document_that_cannot_be_merged_is_kept_both_ways() {
+    let world = world();
+    let payload = id_vault(&world);
+    edit_in_checkout(&world, &world.first, |text| {
+        text.replace("second line", "theirs")
+    });
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    edit_in_checkout(&world, &world.second, |text| {
+        text.replace("second line", "ours")
+    });
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 1, "{}{}", out(&synced), err(&synced));
+    let both = payloads(&world.second);
+    assert_eq!(both.len(), 2, "{both:?}");
+    let other = both
+        .iter()
+        .find(|path| **path != payload)
+        .expect("the copy");
+    assert!(decrypted(&world, &world.second, &payload).contains("ours"));
+    assert!(decrypted(&world, &world.second, other).contains("theirs"));
+
+    // The copy is a document of its own, named by its new id, and the repository conforms with nothing to say about it.
+    let id = other
+        .trim_start_matches("Hidden/")
+        .trim_end_matches(".age")
+        .to_string();
+    assert!(decrypted(&world, &world.second, other).contains(&format!("id: {id}\n")));
+    let verified = world.second(&["verify", "--strict"]);
+    assert_eq!(code(&verified), 0, "{}", out(&verified));
+    let checked_out = fjord_in(&world.second, &world.config, &["decrypt", "Hidden"]);
+    assert_eq!(code(&checked_out), 0, "{}", err(&checked_out));
+    assert!(world
+        .second
+        .join(format!("Hidden/plan.conflict-{}.md", &id[id.len() - 8..]))
+        .is_file());
+}
