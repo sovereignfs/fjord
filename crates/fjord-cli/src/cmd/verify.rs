@@ -35,7 +35,7 @@ pub fn run(args: &VerifyArgs, global: &GlobalArgs) -> Result<ExitCode> {
         vault: args.vault.clone(),
     };
 
-    let report = verify::verify(&root, &options)?;
+    let report = crate::cmd::check(&root, &options)?;
     if args.vault.is_some() && report.repository.is_some() {
         return Ok(usage(
             "--vault is for version 1 repositories; a version 2 repository has no vaults",

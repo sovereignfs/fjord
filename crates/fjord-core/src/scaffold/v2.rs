@@ -479,6 +479,26 @@ pub fn plan_encrypt(
     })
 }
 
+/// `fjord.json` with the encrypted repository's recipient replaced by `recipient`, every other field where it was. The
+/// payloads are the client's to encrypt again to it, with the manifest written after them (spec §11.4: this revokes
+/// nothing already committed).
+pub fn plan_replace_key(manifest: &[u8], recipient: &str) -> Result<String, ConvertError> {
+    let parsed = version_2(manifest)?;
+    match parsed.encryption() {
+        EncryptionField::Object(_) => {}
+        EncryptionField::Absent | EncryptionField::Null => return Err(ConvertError::NotEncrypted),
+        EncryptionField::NotAnObject => return Err(ConvertError::EncryptionUnreadable),
+    }
+    if !is_recipient(recipient) {
+        return Err(ConvertError::NotARecipient);
+    }
+    let mut raw = parsed.raw().clone();
+    if let Some(Value::Object(encryption)) = raw.get_mut(field::ENCRYPTION) {
+        encryption.insert(field::RECIPIENT.to_string(), json!(recipient));
+    }
+    Ok(super::pretty(&Value::Object(raw)))
+}
+
 /// What making an encrypted repository plaintext changes (spec §6.7), after a checkout has decrypted every file: `fjord.json`,
 /// then the payloads (the client's to remove), then the guard, and the checkout's record last.
 #[derive(Debug, Clone)]
@@ -653,6 +673,30 @@ mod tests {
         );
         let plain = new(NewKind::Drive(Encryption::Plaintext)).expect("plan");
         assert!(!ignores_everything(contents(&plain, ".gitignore")));
+    }
+
+    #[test]
+    fn replacing_the_key_changes_the_recipient_and_nothing_else() {
+        let other = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";
+        let manifest = format!(
+            r#"{{"fjord":2,"x":1,"encryption":{{"tool":"age","recipient":"{RECIPIENT}","y":2,"armor":false}},"name":"n"}}"#
+        );
+        let replaced = plan_replace_key(manifest.as_bytes(), other).expect("a plan");
+        let expected = manifest.replace(RECIPIENT, other);
+        let compact = |text: &str| {
+            serde_json::to_string(&serde_json::from_str::<Value>(text).expect("json"))
+                .expect("json")
+        };
+        assert_eq!(compact(&replaced), compact(&expected));
+
+        assert_eq!(
+            plan_replace_key(br#"{"fjord":2,"encryption":null}"#, other),
+            Err(ConvertError::NotEncrypted)
+        );
+        assert_eq!(
+            plan_replace_key(manifest.as_bytes(), "AGE-SECRET-KEY-1"),
+            Err(ConvertError::NotARecipient)
+        );
     }
 
     #[test]

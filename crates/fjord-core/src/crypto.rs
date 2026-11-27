@@ -294,8 +294,8 @@ pub fn identity_for(text: &str, recipient: &str) -> Result<Identities, Error> {
     parse_identities(line)
 }
 
-/// The public keys of the X25519 secret keys in an identity file's text.
-fn x25519_public_keys(text: &str) -> Vec<String> {
+/// The public keys of the X25519 secret keys in an identity file's text, in the file's order.
+pub fn x25519_public_keys(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
         .filter(|line| is_secret_key(line))

@@ -133,7 +133,7 @@ fn golden_unsupported_version() {
     assert_golden("E103", &stdout_of(&fjord("broken/E103", &["verify"])));
 }
 
-// --- Version 2: read, not yet written ------------------------------------
+// --- Version 2 -----------------------------------------------------------
 
 #[test]
 fn golden_version_2_journal() {
@@ -155,7 +155,7 @@ fn a_version_2_report_describes_the_repository_and_no_vaults() {
     let document: Value = serde_json::from_str(&stdout_of(&output)).expect("JSON");
     assert_eq!(document["formatVersion"], Value::from(2));
     assert_eq!(document["conforms"], Value::Bool(true));
-    assert_eq!(document["readOnly"], Value::Bool(true));
+    assert_eq!(document["readOnly"], Value::Bool(false));
     assert_eq!(document["vaults"], serde_json::json!([]));
     assert_eq!(
         document["repository"],
@@ -192,7 +192,7 @@ fn nothing_writes_to_a_repository_this_build_does_not_write() {
     let recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
     let other = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";
     for (version, said_why) in [
-        (2, "reads but does not write yet"),
+        (2, "version 2 repository"),
         (3, "made by a newer version of Fjord"),
     ] {
         let copy = tempfile::tempdir().expect("temporary directory");

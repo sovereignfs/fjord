@@ -92,7 +92,7 @@ Each command has its own section below. Every command takes the options listed u
 | `fjord grep` | Searches document contents, encrypted vaults included. |
 | `fjord encrypt` | Encrypts a file in place inside an encrypted vault, checks a decrypted vault back in, or (`--permanent`) makes a plaintext vault an encrypted one. |
 | `fjord decrypt` | Decrypts a file to stdout, decrypts a whole vault in place to edit it, or (`--permanent`) makes an encrypted vault plaintext. |
-| `fjord key` | Makes an identity, and adds, lists and removes a vault's recipients. |
+| `fjord key` | Makes and shows an identity; replaces a version 2 repository's key; adds, lists and removes a version 1 vault's recipients. |
 | `fjord rekey` | Re-encrypts a whole vault to its current recipients. |
 | `fjord vault` | Creates and lists vaults, plaintext or encrypted. |
 | `fjord export` | Decrypts a vault into a plain directory. |
@@ -118,8 +118,9 @@ Each command has its own section below. Every command takes the options listed u
 ### Version 2 repositories
 
 A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
-§2, §6). The commands are moving to it one by one: `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt`,
-`decrypt` and `sync` work in it. The others still refuse to write it.
+§2, §6). `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt`, `decrypt`, `sync` and `key new`, `show` and `replace`
+work in it. `rekey`, `vault`, `key add`, `list` and `remove`, `export`, `import` and `verify --fix` are for version 1 and
+refuse it. `fjord init` still makes version 1.
 
 Writing to an encrypted one needs your identity (`--identity`, or `~/.config/fjord/identity.txt`), holding the repository's
 recipient: what is written can then be read back, and is written to no other key. A commit Fjord makes there refuses while
@@ -277,14 +278,10 @@ $ fjord verify
   ✓ fjord.json          format version 2 · journal · encrypted · 2 files
 
   0 errors, 0 warnings
-
-  read-only: this repository is Fjord format version 2, which this build reads but does not write yet.
-  Reading it is fine; this build must not write to it.
 ```
 
 `--json` then adds `repository` (whether it is encrypted, its file naming and content, and how many Docs and files) and an empty
-`vaults`. **This build reads version 2 and writes version 1:** every command that writes refuses a version 2 repository, and `ls`
-and `grep` find nothing in it, since they look in vaults. A version 1 repository is checked and used as before.
+`vaults`.
 
 The `--json` shape is published API, specified by
 [`schema/verify.schema.json`](https://github.com/sovereignfs/fjord/blob/main/schema/verify.schema.json) and checked against
@@ -730,6 +727,8 @@ missing one is treated as an error.
 
 ```bash
 fjord key new                            # generate an identity
+fjord key show                           # your public key, and whether it is the repository's
+fjord key replace                        # version 2: a new key, every file encrypted to it
 fjord key add <recipient> --vault Private
 fjord key list
 fjord key remove <recipient> --vault Private
@@ -757,6 +756,19 @@ or run `fjord rekey` after adding one.
 **Removing a recipient revokes nothing.** Every version already in git
 history stays readable by that key, permanently. `fjord key remove` says so
 before it acts.
+
+#### In a version 2 repository
+
+There is one recipient and one identity, so `add`, `list` and `remove` have nothing to change and say so.
+
+`fjord key show` prints the public keys of your identity, never a secret, and marks the repository's.
+
+`fjord key replace` makes a new identity, encrypts every file to it and commits, as one commit. It asks first (`--yes` answers),
+and **it revokes nothing**: every version already committed stays readable with the old key, permanently. The new key is added at
+the top of your identity file, above the old ones, which the history still needs; it is saved before any file is rewritten. If
+the rewrite cannot finish, the repository is restored and running it again uses the same new key. It needs a git repository with
+nothing uncommitted, an identity in a file (not on stdin) outside every repository, holding the current key, and every payload
+opening with it. Give every other copy of your identity the new key, then `fjord sync`.
 
 ### `fjord rekey <vault>`
 
@@ -1050,7 +1062,7 @@ Spec §10 asks a client to declare which levels it implements. This build
 declares **L0 through L3**: it reads and writes plaintext vaults, and reads
 and writes encrypted ones. The declaration is published in
 `fjord verify --json` as `conformance`, and a repository of a format version
-newer than this build writes (version 2 today) is read-only whatever it says.
+newer than 2 is read-only whatever it says.
 
 One limit on L3: spec §6.2 lets a vault list SSH recipients and requires
 every file to be encrypted to *all* recipients. This build links no RSA

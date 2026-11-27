@@ -225,7 +225,7 @@ fn the_parsers_read_the_help_they_are_given() {
     }
     assert_eq!(
         commands_of(&help(&["key"])),
-        ["new", "add", "list", "remove"]
+        ["new", "show", "replace", "add", "list", "remove"]
     );
     assert_eq!(commands_of(&help(&["vault"])), ["add", "list"]);
 }

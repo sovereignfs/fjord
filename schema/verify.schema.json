@@ -37,7 +37,7 @@
     },
     "readOnly": {
       "type": "boolean",
-      "description": "True when this build must not write to the repository: it declares a format version newer than the one this build writes, whether or not this build can read it. Writing to it is forbidden (spec §10.1)."
+      "description": "True when this build must not write to the repository: it declares a format version newer than any this program writes, whether or not it can read it. Writing to it is forbidden (spec §10.1)."
     },
     "repositoryKind": {
       "type": "string",

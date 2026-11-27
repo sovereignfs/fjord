@@ -334,6 +334,19 @@ pub enum KeyCommand {
         out: Option<PathBuf>,
     },
 
+    /// Show your public key, and whether it is the repository's. Never the secret.
+    Show,
+
+    /// Replace a version 2 repository's key: a new identity, every file encrypted to it, in one commit.
+    ///
+    /// This revokes nothing. Every version already committed stays readable with the old key, permanently. The new
+    /// identity is added to your identity file, above the old one, which the history still needs.
+    Replace {
+        /// Do not ask first.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
     /// Add a recipient to a vault.
     ///
     /// This does not grant access to files written earlier: age encrypts to

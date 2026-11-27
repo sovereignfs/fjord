@@ -198,6 +198,23 @@ impl Git {
             .context("could not stage files")
     }
 
+    /// Every path git follows.
+    pub fn tracked_paths(&self) -> Result<std::collections::BTreeSet<String>> {
+        let output = self.run(&["ls-files", "-z"])?;
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// Put every followed file back as the index has it. For undoing a rewrite begun from a clean tree.
+    pub fn restore_all(&self) -> Result<()> {
+        self.run(&["checkout", "--quiet", "--", "."])
+            .map(drop)
+            .context("could not restore the files")
+    }
+
     /// Paths left conflicted by a merge. Spec §9.1.
     pub fn unmerged_paths(&self) -> Result<Vec<String>> {
         let output = self.run(&["diff", "--name-only", "--diff-filter=U"])?;

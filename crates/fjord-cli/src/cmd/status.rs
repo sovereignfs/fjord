@@ -18,7 +18,7 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
 
     let report =
-        verify::verify(&root, &Options::default()).context("could not check the repository")?;
+        crate::cmd::check(&root, &Options::default()).context("could not check the repository")?;
 
     let repository = Git::new(&root);
     let git = if repository.is_repository() {

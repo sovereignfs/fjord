@@ -17,6 +17,7 @@ pub mod crypt;
 pub mod grep;
 pub mod guard;
 pub mod init;
+pub mod key_repository;
 pub mod keys;
 pub mod list;
 pub mod new;
@@ -33,6 +34,7 @@ use anyhow::{Context, Result};
 use fjord_core::crypto;
 use fjord_core::repository::Repository;
 use fjord_core::store::{Layout, Writer};
+use fjord_core::verify as conformance;
 use owo_colors::OwoColorize;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -279,23 +281,43 @@ pub fn ensure_writable(root: &Path) -> Result<Option<ExitCode>> {
     };
 
     match manifest.version() {
-        Some(version) if version > i64::from(fjord_core::FORMAT_VERSION) => {
+        Some(version) if version == i64::from(fjord_core::NEWEST_READABLE_VERSION) => Ok(Some(usage(
+            "this command works on a version 1 repository's vaults, and this is a version 2 repository, which has none",
+        ))),
+        Some(version) if version > i64::from(fjord_core::NEWEST_READABLE_VERSION) => {
             Ok(Some(refuse_version(Some(version))))
         }
         _ => Ok(None),
     }
 }
 
-/// Why this build may not write to a repository declaring `version`: it reads it but does not write it yet, or it is
-/// newer than anything this build reads. Spec §10.1.
+/// The format version `fjord.json` at `root` declares, if it can be read.
+pub fn version_of(root: &Path) -> Option<i64> {
+    let bytes = std::fs::read(root.join(fjord_core::REPOSITORY_MANIFEST)).ok()?;
+    fjord_core::manifest::Manifest::parse(&bytes)
+        .ok()?
+        .version()
+}
+
+/// `fjord-core`'s verification, with `read_only` as this program has it: it writes version 2 too, which the library's
+/// version 1 writers do not.
+pub fn check(
+    root: &Path,
+    options: &conformance::Options,
+) -> Result<conformance::Report, conformance::Error> {
+    let mut report = conformance::verify(root, options)?;
+    report.read_only = report
+        .version
+        .is_some_and(|version| version > i64::from(fjord_core::NEWEST_READABLE_VERSION));
+    Ok(report)
+}
+
+/// Why this build may not write to a repository declaring `version`, which is newer than any it writes. Spec §10.1.
 pub fn read_only_reason(version: Option<i64>) -> String {
     match version {
-        Some(version) if version == i64::from(fjord_core::NEWEST_READABLE_VERSION) => format!(
-            "this repository is Fjord format version {version}, which this build reads but does not write yet."
-        ),
         Some(version) => format!(
-            "this repository was made by a newer version of Fjord (format version {version}; this build writes {}).",
-            fjord_core::FORMAT_VERSION
+            "this repository was made by a newer version of Fjord (format version {version}; this build writes up to {}).",
+            fjord_core::NEWEST_READABLE_VERSION
         ),
         None => "this repository was made by a newer version of Fjord.".to_string(),
     }

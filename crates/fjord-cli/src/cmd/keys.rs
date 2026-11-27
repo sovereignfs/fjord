@@ -28,10 +28,25 @@ use std::path::Path;
 pub fn run(command: &KeyCommand, global: &GlobalArgs) -> Result<ExitCode> {
     match command {
         KeyCommand::New { out } => new(out.as_deref(), global),
+        KeyCommand::Show => crate::cmd::key_repository::show(global),
+        KeyCommand::Replace { yes } => crate::cmd::key_repository::replace(*yes, global),
+        KeyCommand::Add { .. } | KeyCommand::List { .. } | KeyCommand::Remove { .. }
+            if in_version_2(global)? =>
+        {
+            Ok(usage(
+                "a version 2 repository has one recipient, so there is no list to change: `fjord key show` shows it, and \
+                 `fjord key replace` replaces it",
+            ))
+        }
         KeyCommand::Add { recipient, vault } => add(recipient, vault, global),
         KeyCommand::List { vault } => list(vault.as_deref(), global),
         KeyCommand::Remove { recipient, vault } => remove(recipient, vault, global),
     }
+}
+
+fn in_version_2(global: &GlobalArgs) -> Result<bool> {
+    let root = find_root(global.repo.as_deref())?;
+    Ok(crate::cmd::version_of(&root) == Some(i64::from(fjord_core::NEWEST_READABLE_VERSION)))
 }
 
 // --- key new -------------------------------------------------------------
@@ -94,9 +109,18 @@ fn new(out: Option<&Path>, global: &GlobalArgs) -> Result<ExitCode> {
         println!("  {} {}", style.good("identity"), path.display());
         println!("  {} {}", style.dim("public key"), identity.recipient);
         println!();
-        println!("  Register it as a recipient of a vault:");
-        println!();
-        println!("      fjord key add {} --vault Private", identity.recipient);
+        if in_version_2(global)? {
+            println!("  Encrypt a plaintext repository to it:");
+            println!();
+            println!(
+                "      fjord encrypt . --permanent --recipient {}",
+                identity.recipient
+            );
+        } else {
+            println!("  Register it as a recipient of a vault:");
+            println!();
+            println!("      fjord key add {} --vault Private", identity.recipient);
+        }
         println!();
         println!(
             "  {}",

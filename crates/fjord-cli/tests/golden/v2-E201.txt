@@ -5,6 +5,3 @@
             not an encrypted payload; decrypted content must live outside the repository
 
   1 error, 0 warnings
-
-  read-only: this repository is Fjord format version 2, which this build reads but does not write yet.
-  Reading it is fine; this build must not write to it.
