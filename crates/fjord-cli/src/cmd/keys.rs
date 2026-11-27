@@ -16,13 +16,13 @@
 
 use crate::cli::{ExitCode, GlobalArgs, KeyCommand};
 use crate::cmd::{
-    default_identity_path, enclosing_repository, ensure_writable, find_root, plural, usage, Style,
+    default_identity_path, enclosing_repository, ensure_writable, find_root, plural, usage,
+    write_secret, Style,
 };
 use anyhow::{Context, Result};
 use fjord_core::crypto;
 use fjord_core::manifest::{self, RecipientKind};
 use fjord_core::vault;
-use std::io::Write;
 use std::path::Path;
 
 pub fn run(command: &KeyCommand, global: &GlobalArgs) -> Result<ExitCode> {
@@ -81,15 +81,10 @@ fn new(out: Option<&Path>, global: &GlobalArgs) -> Result<ExitCode> {
         )));
     }
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
-    }
-
     let identity = crypto::generate_identity();
     let contents =
         crypto::identity_file_contents(&identity, &fjord_core::scalar::now_rfc3339_utc());
-    write_private(&path, contents.as_bytes())
+    write_secret(&path, contents.as_bytes())
         .with_context(|| format!("could not write {}", path.display()))?;
 
     let style = Style::detect();
@@ -129,20 +124,6 @@ fn new(out: Option<&Path>, global: &GlobalArgs) -> Result<ExitCode> {
     }
 
     Ok(ExitCode::Ok)
-}
-
-/// Write a file only the owner can read.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
 }
 
 // --- key add -------------------------------------------------------------

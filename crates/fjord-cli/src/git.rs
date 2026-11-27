@@ -176,16 +176,27 @@ impl Git {
             .is_empty())
     }
 
-    /// What git ignores here, a folder it ignores whole as one entry.
+    /// What git ignores here, a folder it ignores whole as one entry. In a directory that is no repository yet, what it
+    /// would ignore once it is, found with a throwaway repository elsewhere so that nothing is written here.
     pub fn ignored_paths(&self) -> Result<Vec<String>> {
-        let output = self.run(&[
+        let list = [
             "ls-files",
             "--others",
             "--ignored",
             "--exclude-standard",
             "--directory",
             "-z",
-        ])?;
+        ];
+        let output = if self.is_repository() {
+            self.run(&list)?
+        } else {
+            let scratch = tempfile::tempdir().context("could not create a scratch directory")?;
+            let directory = scratch.path().join("git").to_string_lossy().into_owned();
+            self.run(&["init", "--bare", "--quiet", &directory])?;
+            let mut arguments = vec!["--git-dir", &directory, "--work-tree", "."];
+            arguments.extend(list);
+            self.run(&arguments)?
+        };
         Ok(output
             .split('\0')
             .filter(|path| !path.is_empty())

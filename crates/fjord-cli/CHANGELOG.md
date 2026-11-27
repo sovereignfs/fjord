@@ -18,7 +18,7 @@ tagging it.
   one recipient, a `content` directory. New diagnostics `E113` (`content` is not a directory of the repository), `E307` (`encryption`
   is neither an object nor `null`), `E308` (a payload with no X25519 recipient) and `W607` (a payload with further recipients too).
   `--json` adds `repository`.
-  `fjord init` still makes version 1, so nothing here produces a version 2 repository yet; `fjord migrate` comes later.
+  `fjord migrate`, which moves a version 1 repository to version 2, comes later.
 - **The commands work in a version 2 repository** (RFC 0005):
   - `ls`, `grep` and `status` read it.
   - `new`, `open`, and `encrypt` and `decrypt` of one file write it, to its one recipient, with an identity that holds that key.
@@ -38,6 +38,13 @@ tagging it.
 
 ### Changed
 
+- **breaking: `fjord init` makes version 2 repositories.** A drive is plaintext unless `--encrypt` is given, a journal is
+  encrypted unless `--no-encrypt` is, and a site never is. An encrypted one is made for your identity's key (`--identity`,
+  or the default one, made if there is none and kept outside the repository), so it can be written to at once.
+- **breaking: `fjord init --adopt` makes version 2 repositories too.** `--content <dir>` names the content folder in place
+  of `--vault`, `--encrypt-existing` encrypts the whole directory through a checkout, and ignored files, staged changes,
+  links, `.age` files and nested repositories stop it before anything is written. `--json` of both reports `encrypted`,
+  `recipient` and `identity` in place of `vaults`.
 - **breaking: the specification is version 2.** Vaults are withdrawn: a repository is encrypted as a whole to one key, or not at all.
   Version 1 is kept in the specification's Appendix A, and its repositories are checked and used as before.
 - `E103` is for a format version newer than 2 (version 2 is read).

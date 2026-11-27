@@ -2,48 +2,47 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `fjord init` — create a conforming repository.
+//! `fjord init` — create a conforming repository, of format version 2.
 //!
-//! Three things happen, in this order, and the order matters: everything
-//! that can fail without touching the disk is checked first, then the files
-//! are written, then git. A missing `git` is reported before any file
-//! exists, rather than leaving a half-made repository behind.
+//! The order matters: everything that can fail without touching the disk is checked first (the directory, the flags,
+//! git, the key), then a new identity is saved if one is needed, then the repository's files are written, then git. A
+//! missing `git` is reported before any file exists, rather than leaving a half-made repository behind, and no
+//! repository is ever written for a key that is not safely kept.
 //!
 //! # Prompting
 //!
-//! [`ask`] is a plain function over a reader and a writer, and the terminal
-//! check lives in [`run`]. That keeps the interactive path testable without
-//! a pseudo-terminal: the tests drive `ask` directly with in-memory
-//! buffers, and the end-to-end tests cover `--no-input`.
+//! [`ask`] and [`ask_yes_no`] are plain functions over a reader and a writer, and the terminal check lives in [`run`].
+//! That keeps the interactive path testable without a pseudo-terminal: the tests drive them with in-memory buffers, and
+//! the end-to-end tests cover `--no-input`.
 
 use crate::cli::{ExitCode, GlobalArgs, InitArgs};
-use crate::cmd::{plural, usage, Style};
+use crate::cmd::{
+    default_identity_path, enclosing_repository, read_identity, resolve_destination, usage,
+    write_secret, Style,
+};
 use crate::git::{Git, DEFAULT_BRANCH};
 use anyhow::{Context, Result};
-use fjord_core::scaffold::{
-    self, KindChoice, KindSettings, Plan, SiteEngine, PRIVATE_VAULT, PUBLIC_VAULT,
-};
-use std::io::{self, BufRead, IsTerminal, Write};
+use fjord_core::scaffold::{self, v2, Plan, SiteEngine};
+use fjord_core::{crypto, scalar};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// What `--vault` is told: version 1 made vaults, and a version 2 repository has none.
+pub(crate) const NO_VAULTS: &str = "--vault is gone: a repository has no vaults, and is encrypted as a whole or not at \
+     all (--encrypt, --no-encrypt). With --adopt, --content <dir> names the folder the content is in";
 
 pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
+    if !args.vault.is_empty() {
+        return Ok(usage(NO_VAULTS));
+    }
     if args.adopt {
         return crate::cmd::adopt::run(args, global);
     }
-    if !args.vault.is_empty() || args.encrypt_existing {
+    if args.content.is_some() || args.encrypt_existing {
         return Ok(usage(
-            "--vault and --encrypt-existing are for --adopt, which makes a repository of a directory \
-             that already has files",
-        ));
-    }
-    if global.identity.is_some() {
-        // Registering a recipient is `key add`, which arrives with M3.
-        // Accepting the flag and ignoring it would produce a repository the
-        // user believes they can write to.
-        return Ok(usage(
-            "an identity cannot be registered yet; that arrives with `fjord key add`. \
-             Re-run without --identity (or unset FJORD_IDENTITY) and add the key by hand — \
-             the generated README explains how",
+            "--content and --encrypt-existing are for --adopt, which makes a repository of a directory that already \
+             has files",
         ));
     }
 
@@ -51,114 +50,239 @@ pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
         Some(path) => path.clone(),
         None => PathBuf::from("."),
     };
-
     if let Some(problem) = unscaffoldable(&target)? {
         return Ok(usage(problem));
     }
-
     let kind = args.kind.as_deref().unwrap_or("drive");
     if let Some(problem) = misplaced_flags(kind, args) {
         return Ok(usage(problem));
     }
 
-    // Defaults, then the interactive overrides.
+    // Defaults, then the interactive overrides. A journal is encrypted unless asked otherwise (spec §3.1).
     let mut name = match &args.name {
         Some(name) => name.clone(),
         None => default_name(&target),
     };
-    // A drive's Private vault and a journal are encrypted unless asked otherwise (spec §3.1).
-    let mut encrypt = !args.no_encrypt;
+    let chosen = match (args.encrypt, args.no_encrypt) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    let mut encrypt = chosen.unwrap_or(kind == "journal");
     let mut engine = args.engine.as_deref().and_then(SiteEngine::parse);
 
-    let interactive = !global.no_input && io::stdin().is_terminal();
-    if interactive {
+    // An identity on stdin is not a person at a terminal.
+    let from_stdin = global.identity.as_deref() == Some(Path::new("-"));
+    if !global.no_input && !from_stdin && io::stdin().is_terminal() {
         let mut stdin = io::stdin().lock();
         let mut stderr = io::stderr();
-        match kind {
-            "drive" => {
-                let answers = ask(&mut stdin, &mut stderr, &name, encrypt)?;
-                name = answers.0;
-                encrypt = answers.1;
-            }
-            _ => {
-                name = ask_name(&mut stdin, &mut stderr, &name)?;
-                if kind == "journal" && !args.no_encrypt {
-                    encrypt = ask_yes_no(&mut stdin, &mut stderr, "Encrypt the journal?", true)?;
-                }
-                if kind == "ssg" && engine.is_none() {
-                    engine = ask_engine(&mut stdin, &mut stderr)?;
-                }
-            }
+        name = ask(&mut stdin, &mut stderr, &name)?;
+        if kind != "ssg" && chosen.is_none() {
+            let question = match kind {
+                "journal" => "Encrypt the journal?",
+                _ => "Encrypt the repository?",
+            };
+            encrypt = ask_yes_no(&mut stdin, &mut stderr, question, encrypt)?;
+        }
+        if kind == "ssg" && engine.is_none() {
+            engine = ask_engine(&mut stdin, &mut stderr)?;
         }
     }
 
-    let choice = match kind {
-        "journal" => KindChoice::Journal { encrypted: encrypt },
-        "ssg" => match engine {
-            Some(engine) => KindChoice::Ssg { engine },
-            None => {
-                return Ok(usage(
-                    "--kind ssg needs --engine astro or --engine jekyll: the site's engine \
-                     decides what is scaffolded",
-                ))
-            }
-        },
-        _ => KindChoice::Drive {
-            encrypt_private: encrypt,
-        },
+    let engine = match (kind, engine) {
+        ("ssg", None) => {
+            return Ok(usage(
+                "--kind ssg needs --engine astro or --engine jekyll: the site's engine decides what is scaffolded",
+            ))
+        }
+        (_, engine) => engine,
     };
 
-    // Checked before writing, so a missing git never leaves a repository
-    // half-made.
+    // Checked before writing, so a missing git never leaves a repository half-made.
     if !args.no_git && !Git::is_available() {
         anyhow::bail!(
-            "`git` is not on PATH. Install it, or pass --no-git to create the \
-             repository without initialising one"
+            "`git` is not on PATH. Install it, or pass --no-git to create the repository without initialising one"
         );
     }
-
-    let settings = KindSettings {
-        name: name.clone(),
-        // The binary's name and the version it was built as, from the same
-        // `CARGO_PKG_VERSION` that `fjord --version` prints. Compiled in, so
-        // it follows every version bump with nothing to edit — and a test
-        // compares it with `--version` itself rather than with a literal.
-        generator: concat!("fjord ", env!("CARGO_PKG_VERSION")).to_string(),
-        kind: choice,
+    let key = match encrypt {
+        true => match Key::for_new_repository(global, &target)? {
+            Ok(key) => Some(key),
+            Err(code) => return Ok(code),
+        },
+        false => None,
     };
+    let encryption = match &key {
+        Some(key) => v2::Encryption::To(key.recipient.clone()),
+        None => v2::Encryption::Plaintext,
+    };
+    let new = v2::NewRepository {
+        name,
+        // The binary's name and the version it was built as, from the same `CARGO_PKG_VERSION` that `fjord --version`
+        // prints.
+        generator: concat!("fjord ", env!("CARGO_PKG_VERSION")).to_string(),
+        kind: match (kind, engine) {
+            ("journal", _) => v2::NewKind::Journal(encryption),
+            ("ssg", Some(engine)) => v2::NewKind::Site(engine),
+            _ => v2::NewKind::Drive(encryption),
+        },
+    };
+    let plan = v2::plan_new(&new).context("could not plan the repository")?;
 
-    let plan = scaffold::plan_kind(&settings);
+    // The key first: a repository must never be written for a key that was not kept.
+    if let Some(key) = &key {
+        key.save()?;
+    }
     scaffold::write(&target, &plan)
         .with_context(|| format!("could not create a repository in {}", target.display()))?;
 
     if !args.no_git {
-        // The scaffolding has already succeeded at this point, so say so:
-        // the user needs to know the repository exists and only the commit
-        // is missing, or they will try to create it again and be told the
-        // directory is not empty.
+        // The scaffolding has already succeeded at this point, so say so: the user needs to know the repository exists
+        // and only the commit is missing, or they will try to create it again and be told the directory is not empty.
         commit(&target).with_context(|| {
             format!(
-                "the repository in {} was created, but git was not initialised. \
-                 Fix the problem below, then finish with `git add -A && \
-                 git commit -m \"Initial Fjord repository\"`",
+                "the repository in {} was created, but git was not initialised. Fix the problem below, then finish \
+                 with `git add -A && git commit -m \"Initial Fjord repository\"`",
                 target.display()
             )
         })?;
     }
 
+    let made = Made {
+        target: &target,
+        name: &new.name,
+        kind,
+        key: key.as_ref(),
+        plan: &plan,
+        git: !args.no_git,
+    };
     if global.json {
-        println!("{}", render_json(&target, &settings, &plan, !args.no_git));
+        println!("{}", render_json(&made));
     } else if !global.quiet {
-        report(&target, &settings, &plan, Style::detect())?;
+        report(&made, Style::detect())?;
+    }
+    Ok(ExitCode::Ok)
+}
+
+/// The key an encrypted repository is made for: your identity's, or one made now.
+pub(crate) struct Key {
+    pub recipient: String,
+    /// Where the identity is: a path, or `stdin`.
+    pub identity: String,
+    /// An identity file still to be written, for one made now.
+    made: Option<(PathBuf, Zeroizing<String>)>,
+}
+
+impl Key {
+    /// The key to encrypt a repository at `target` to: the first of the identity given (`--identity`), else of the
+    /// default one, else a new one for the default place. Nothing is written until [`Key::save`].
+    pub fn for_new_repository(
+        global: &GlobalArgs,
+        target: &Path,
+    ) -> Result<std::result::Result<Key, ExitCode>> {
+        let (path, text) = match global.identity.as_deref() {
+            Some(path) if path == Path::new("-") => {
+                let mut text = Zeroizing::new(String::new());
+                io::stdin()
+                    .read_to_string(&mut text)
+                    .context("could not read an identity from stdin")?;
+                (None, text)
+            }
+            Some(path) => {
+                if !path.is_file() {
+                    return Ok(Err(usage(format!(
+                        "there is no identity at {0}. Make one with `fjord key new --out {0}`, or leave --identity out",
+                        path.display()
+                    ))));
+                }
+                if let Some(problem) = inside(path, target) {
+                    return Ok(Err(usage(problem)));
+                }
+                (Some(path.to_path_buf()), read_identity(path)?)
+            }
+            None => {
+                let path = default_identity_path()?;
+                if let Some(problem) = inside(&path, target) {
+                    return Ok(Err(usage(problem)));
+                }
+                if !path.exists() {
+                    let identity = crypto::generate_identity();
+                    let contents =
+                        crypto::identity_file_contents(&identity, &scalar::now_rfc3339_utc());
+                    return Ok(Ok(Key {
+                        recipient: identity.recipient,
+                        identity: path.display().to_string(),
+                        made: Some((path, contents)),
+                    }));
+                }
+                let text = read_identity(&path)?;
+                (Some(path), text)
+            }
+        };
+        let label = path.map_or_else(|| "stdin".to_string(), |path| path.display().to_string());
+        match crypto::recipient_of(&text) {
+            Ok(recipient) => Ok(Ok(Key {
+                recipient,
+                identity: label,
+                made: None,
+            })),
+            Err(error) => Ok(Err(usage(format!(
+                "{label} holds no age key a repository can be encrypted to: {error}"
+            )))),
+        }
     }
 
-    Ok(ExitCode::Ok)
+    /// Whether the identity is one made now.
+    pub fn created(&self) -> bool {
+        self.made.is_some()
+    }
+
+    /// Write the identity, if it was made now. Never over one that is there.
+    pub fn save(&self) -> Result<()> {
+        if let Some((path, contents)) = &self.made {
+            write_secret(path, contents.as_bytes())
+                .with_context(|| format!("could not write {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Tell the person where their key is and what losing it means.
+    pub fn report(&self, style: Style) {
+        println!("  {} {}", style.dim("public key"), self.recipient);
+        match self.created() {
+            true => println!(
+                "  {} {}  {}",
+                style.dim("identity"),
+                self.identity,
+                style.dim("made now")
+            ),
+            false => println!("  {} {}", style.dim("identity"), self.identity),
+        }
+        println!();
+        println!(
+            "  {}",
+            style.warning("Back up the identity file. There is no recovery service: without it nothing here can be read.")
+        );
+        println!("  README.md is not encrypted: anyone who can read the repository can read it.");
+    }
+}
+
+/// Why an identity at `path` may not be used for a repository at `target` (spec §11.3).
+fn inside(path: &Path, target: &Path) -> Option<String> {
+    let path_resolved = resolve_destination(path);
+    let within = path_resolved.starts_with(resolve_destination(target));
+    (within || enclosing_repository(&path_resolved).is_some()).then(|| {
+        format!(
+            "{} would be inside a Fjord repository. An identity is never stored in the repository it decrypts (spec \
+             §11.3)",
+            path.display()
+        )
+    })
 }
 
 fn commit(target: &Path) -> Result<()> {
     let repository = Git::new(target);
-    // `git init` inside an existing working tree would create a nested
-    // repository, which is almost never what someone meant.
+    // `git init` inside an existing working tree would create a nested repository, which is almost never what someone
+    // meant.
     if !repository.is_repository() {
         repository.init(DEFAULT_BRANCH)?;
     }
@@ -167,43 +291,25 @@ fn commit(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A flag that does not belong to the kind being made, if one was given. Ignoring it would make a
-/// repository other than the one asked for.
+/// A flag that does not belong to the kind being made, if one was given. Ignoring it would make a repository other than
+/// the one asked for.
 fn misplaced_flags(kind: &str, args: &InitArgs) -> Option<String> {
     if args.engine.is_some() && kind != "ssg" {
         return Some("--engine is for --kind ssg".to_string());
     }
-    if args.no_encrypt && kind == "ssg" {
+    if (args.encrypt || args.no_encrypt) && kind == "ssg" {
         return Some(
-            "a site's content is never encrypted: it is published (spec §3.1), so --no-encrypt \
-             has nothing to do"
+            "a site is never encrypted: it is published (spec §3.1), so --encrypt and --no-encrypt do not apply"
                 .to_string(),
         );
     }
     None
 }
 
-/// Whether the vault at `path` of a plan is encrypted.
-fn is_encrypted(settings: &KindSettings, path: &str) -> bool {
-    match settings.kind {
-        KindChoice::Drive { encrypt_private } => encrypt_private && path == PRIVATE_VAULT,
-        KindChoice::Journal { encrypted } => encrypted,
-        KindChoice::Ssg { .. } => false,
-    }
-}
-
-fn kind_name(settings: &KindSettings) -> &'static str {
-    match settings.kind {
-        KindChoice::Drive { .. } => "drive",
-        KindChoice::Journal { .. } => "journal",
-        KindChoice::Ssg { .. } => "ssg",
-    }
-}
-
 /// Why `target` cannot be scaffolded, if it cannot.
 ///
-/// An existing `.git` is tolerated, so that `git init && fjord init` works;
-/// anything else means someone's files are already there.
+/// An existing `.git` is tolerated, so that `git init && fjord init` works; anything else means someone's files are
+/// already there.
 fn unscaffoldable(target: &Path) -> Result<Option<String>> {
     if !target.exists() {
         return Ok(None);
@@ -219,8 +325,8 @@ fn unscaffoldable(target: &Path) -> Result<Option<String>> {
         let name = entry.file_name();
         if name != ".git" {
             return Ok(Some(format!(
-                "{} is not empty (it contains {}). `fjord init` never writes over \
-                 existing files",
+                "{} is not empty (it contains {}). `fjord init` never writes over existing files; `--adopt` makes a \
+                 repository of a directory that has them",
                 target.display(),
                 name.to_string_lossy()
             )));
@@ -247,38 +353,11 @@ fn default_name(target: &Path) -> String {
 
 // --- Prompting -----------------------------------------------------------
 
-/// Ask for the repository name and whether to encrypt `Private`.
+/// Ask for the repository name.
 ///
-/// Prompts go to the writer the caller supplies — stderr in practice, so
-/// that `--json` on stdout stays machine-readable even when a prompt
-/// happens. Returns the name and the encryption choice.
-///
-/// `encrypt_default` of `false` means `--no-encrypt` was given, which is an
-/// answer already: the question is not asked again.
+/// Prompts go to the writer the caller supplies — stderr in practice, so that `--json` on stdout stays machine-readable
+/// even when a prompt happens.
 pub fn ask(
-    reader: &mut impl BufRead,
-    writer: &mut impl Write,
-    name_default: &str,
-    encrypt_default: bool,
-) -> io::Result<(String, bool)> {
-    write!(writer, "Repository name [{name_default}]: ")?;
-    writer.flush()?;
-    let name = match read_line(reader)? {
-        Some(line) if !line.trim().is_empty() => line.trim().to_string(),
-        _ => name_default.to_string(),
-    };
-
-    let encrypt = if encrypt_default {
-        ask_yes_no(reader, writer, "Encrypt the Private vault?", true)?
-    } else {
-        false
-    };
-
-    Ok((name, encrypt))
-}
-
-/// Ask for the repository name alone.
-pub fn ask_name(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     name_default: &str,
@@ -291,8 +370,8 @@ pub fn ask_name(
     })
 }
 
-/// Ask for a site's engine. `None` after three answers that are not one, or at the end of input:
-/// there is no default engine, so the caller refuses rather than guess.
+/// Ask for a site's engine. `None` after three answers that are not one, or at the end of input: there is no default
+/// engine, so the caller refuses rather than guess.
 pub fn ask_engine(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
@@ -319,8 +398,7 @@ fn ask_yes_no(
     default: bool,
 ) -> io::Result<bool> {
     let hint = if default { "[Y/n]" } else { "[y/N]" };
-    // Three attempts, then the default. A prompt must never become a loop
-    // that cannot be escaped.
+    // Three attempts, then the default. A prompt must never become a loop that cannot be escaped.
     for _ in 0..3 {
         write!(writer, "{question} {hint}: ")?;
         writer.flush()?;
@@ -349,169 +427,64 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
 
 // --- Output --------------------------------------------------------------
 
-fn report(target: &Path, settings: &KindSettings, plan: &Plan, style: Style) -> Result<()> {
-    match settings.kind {
-        KindChoice::Drive { encrypt_private } => {
-            report_drive(target, settings, plan, encrypt_private, style)
-        }
-        _ => report_kind(target, settings, plan, style),
-    }
+struct Made<'a> {
+    target: &'a Path,
+    name: &'a str,
+    kind: &'a str,
+    key: Option<&'a Key>,
+    plan: &'a Plan,
+    git: bool,
 }
 
-/// A journal or a site: one vault, presented as the thing itself.
-fn report_kind(target: &Path, settings: &KindSettings, plan: &Plan, style: Style) -> Result<()> {
-    let out = io::stdout();
-    let mut out = out.lock();
-    let (what, detail) = match settings.kind {
-        KindChoice::Journal { encrypted: true } => {
-            ("journal", "encrypted · no recipients yet".to_string())
-        }
-        KindChoice::Journal { encrypted: false } => ("journal", "plaintext".to_string()),
-        KindChoice::Ssg { engine } => ("site", format!("plaintext · {}", engine.as_str())),
-        KindChoice::Drive { .. } => ("drive", String::new()),
+fn report(made: &Made<'_>, style: Style) -> Result<()> {
+    let what = match made.kind {
+        "ssg" => "site",
+        kind => kind,
     };
-    writeln!(
-        out,
-        "  {} {} in {}",
+    println!(
+        "  {} {} in {}  {}",
         style.good(&format!("created {what}")),
-        settings.name,
-        target.display()
-    )?;
-    writeln!(out)?;
-    for (path, _) in &plan.vaults {
-        writeln!(out, "    {:<12}{}", format!("{path}/"), style.dim(&detail))?;
-    }
-    if let Some((vault, _)) = plan.vaults.first() {
-        if is_encrypted(settings, vault) {
-            writeln!(out)?;
-            writeln!(
-                out,
-                "  {vault} has no keys yet, so nothing can be written to it. Add one:"
-            )?;
-            writeln!(out)?;
-            writeln!(out, "      age-keygen -o ~/.config/fjord/identity.txt")?;
-            writeln!(
-                out,
-                "      age-keygen -y ~/.config/fjord/identity.txt >> {vault}/recipients.txt"
-            )?;
-            writeln!(out)?;
-            writeln!(
-                out,
-                "  {}",
-                style.dim("Until then `fjord verify` reports W602. That is expected.")
-            )?;
+        made.name,
+        made.target.display(),
+        style.dim(match made.key {
+            Some(_) => "encrypted",
+            None => "plaintext",
+        })
+    );
+    println!();
+    match made.key {
+        Some(key) => key.report(style),
+        None if made.kind == "journal" => {
+            println!("  A plaintext journal is readable by anyone who can read the repository.")
         }
+        None => {}
     }
-    if matches!(settings.kind, KindChoice::Journal { .. }) {
-        writeln!(out)?;
-        writeln!(
-            out,
+    if made.kind == "journal" {
+        println!(
             "  {}",
             style.dim("`fjord new` with no path writes today's entry.")
-        )?;
+        );
     }
-    writeln!(out)?;
-    writeln!(out, "  {}", style.dim("README.md explains the layout."))?;
+    println!("  {}", style.dim("README.md explains the layout."));
     Ok(())
 }
 
-fn report_drive(
-    target: &Path,
-    settings: &KindSettings,
-    plan: &Plan,
-    encrypt_private: bool,
-    style: Style,
-) -> Result<()> {
-    let out = io::stdout();
-    let mut out = out.lock();
-
-    let documents = plan
-        .files
-        .iter()
-        .filter(|file| file.path.ends_with(".md") && file.path.contains('/'))
-        .count();
-
-    writeln!(
-        out,
-        "  {} {} in {}",
-        style.good("created"),
-        settings.name,
-        target.display()
-    )?;
-    writeln!(out)?;
-    writeln!(
-        out,
-        "    {PUBLIC_VAULT:<12}{}",
-        style.dim(&format!("plaintext · {}", plural(documents, "doc", "docs")))
-    )?;
-    writeln!(
-        out,
-        "    {PRIVATE_VAULT:<12}{}",
-        style.dim(if encrypt_private {
-            "encrypted · no recipients yet"
-        } else {
-            "plaintext"
-        })
-    )?;
-
-    if encrypt_private {
-        // Spec §6.2: a vault with no recipients is valid and unwritable.
-        // Say so plainly, and say what `fjord verify` will report, so the
-        // warning is not a surprise.
-        writeln!(out)?;
-        writeln!(
-            out,
-            "  {PRIVATE_VAULT} has no keys yet, so nothing can be written to it. Add one:"
-        )?;
-        writeln!(out)?;
-        writeln!(out, "      age-keygen -o ~/.config/fjord/identity.txt")?;
-        writeln!(
-            out,
-            "      age-keygen -y ~/.config/fjord/identity.txt >> {PRIVATE_VAULT}/recipients.txt"
-        )?;
-        writeln!(out)?;
-        writeln!(
-            out,
-            "  {}",
-            style.dim("Until then `fjord verify` reports W602. That is expected.")
-        )?;
-    }
-
-    writeln!(out)?;
-    writeln!(out, "  {}", style.dim("README.md explains the format."))?;
-    Ok(())
-}
-
-fn render_json(
-    target: &Path,
-    settings: &KindSettings,
-    plan: &Plan,
-    git_initialised: bool,
-) -> String {
-    let vaults: Vec<serde_json::Value> = plan
-        .vaults
-        .iter()
-        .map(|(path, id)| {
-            serde_json::json!({
-                "path": path,
-                "id": id,
-                "encrypted": is_encrypted(settings, path),
-            })
-        })
-        .collect();
-
+fn render_json(made: &Made<'_>) -> String {
     let document = serde_json::json!({
         "tool": concat!("fjord ", env!("CARGO_PKG_VERSION")),
-        "path": target.display().to_string(),
-        "name": settings.name,
-        "kind": kind_name(settings),
-        "repositoryId": plan.repository_id,
-        "createdAt": plan.created_at,
-        "vaults": vaults,
-        "files": plan.paths(),
+        "path": made.target.display().to_string(),
+        "name": made.name,
+        "kind": made.kind,
+        "encrypted": made.key.is_some(),
+        "recipient": made.key.map(|key| key.recipient.clone()),
+        "identity": made.key.map(|key| key.identity.clone()),
+        "identityCreated": made.key.is_some_and(Key::created),
+        "repositoryId": made.plan.repository_id,
+        "createdAt": made.plan.created_at,
+        "files": made.plan.paths(),
         "git": {
-            "initialised": git_initialised,
-            "branch": if git_initialised { Some(DEFAULT_BRANCH) } else { None },
+            "initialised": made.git,
+            "branch": if made.git { Some(DEFAULT_BRANCH) } else { None },
         },
     });
 
@@ -523,83 +496,60 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// Drive `ask` the way a terminal would, without needing one.
-    fn answer(input: &str, name_default: &str, encrypt_default: bool) -> (String, bool, String) {
+    /// Drive a prompt the way a terminal would, without needing one.
+    fn name_of(input: &str, default: &str) -> String {
+        let mut reader = Cursor::new(input.as_bytes().to_vec());
+        ask(&mut reader, &mut Vec::new(), default).expect("ask")
+    }
+
+    fn yes(input: &str, default: bool) -> (bool, String) {
         let mut reader = Cursor::new(input.as_bytes().to_vec());
         let mut written = Vec::new();
-        let answers = match ask(&mut reader, &mut written, name_default, encrypt_default) {
-            Ok(answers) => answers,
-            Err(err) => panic!("{err}"),
-        };
-        (
-            answers.0,
-            answers.1,
-            String::from_utf8_lossy(&written).to_string(),
-        )
+        let answer = ask_yes_no(&mut reader, &mut written, "Encrypt?", default).expect("ask");
+        (answer, String::from_utf8_lossy(&written).to_string())
     }
 
     #[test]
     fn empty_answers_take_the_defaults() {
-        let (name, encrypt, prompts) = answer("\n\n", "my-documents", true);
-        assert_eq!(name, "my-documents");
-        assert!(encrypt);
-        assert!(prompts.contains("[my-documents]"));
-        assert!(prompts.contains("[Y/n]"));
+        assert_eq!(name_of("\n", "my-documents"), "my-documents");
+        let (answer, prompt) = yes("\n", true);
+        assert!(answer);
+        assert!(prompt.contains("[Y/n]"));
+        let (answer, prompt) = yes("\n", false);
+        assert!(!answer);
+        assert!(prompt.contains("[y/N]"));
     }
 
     #[test]
-    fn a_name_can_be_given() {
-        let (name, _, _) = answer("Research notes\n\n", "my-documents", true);
-        assert_eq!(name, "Research notes");
+    fn a_name_can_be_given_and_is_trimmed() {
+        assert_eq!(name_of("Research notes\n", "x"), "Research notes");
+        assert_eq!(name_of("  Notes  \n", "x"), "Notes");
+        assert_eq!(name_of("   \n", "x"), "x");
     }
 
     #[test]
-    fn whitespace_is_trimmed_and_falls_back() {
-        let (name, _, _) = answer("   \n\n", "my-documents", true);
-        assert_eq!(name, "my-documents");
-        let (name, _, _) = answer("  Notes  \n\n", "my-documents", true);
-        assert_eq!(name, "Notes");
-    }
-
-    #[test]
-    fn encryption_can_be_declined() {
-        for input in ["\nn\n", "\nN\n", "\nno\n", "\nNO\n"] {
-            let (_, encrypt, _) = answer(input, "x", true);
-            assert!(!encrypt, "{input:?} should decline encryption");
+    fn encryption_can_be_chosen_either_way() {
+        for input in ["n\n", "N\n", "no\n", "NO\n"] {
+            assert!(!yes(input, true).0, "{input:?}");
         }
-        for input in ["\ny\n", "\nyes\n", "\nY\n"] {
-            let (_, encrypt, _) = answer(input, "x", true);
-            assert!(encrypt, "{input:?} should accept encryption");
+        for input in ["y\n", "yes\n", "Y\n"] {
+            assert!(yes(input, false).0, "{input:?}");
         }
     }
 
     #[test]
-    fn a_nonsense_answer_is_re_asked() {
-        let (_, encrypt, prompts) = answer("\nmaybe\nn\n", "x", true);
-        assert!(!encrypt);
+    fn a_nonsense_answer_is_re_asked_and_three_take_the_default() {
+        let (answer, prompts) = yes("maybe\nn\n", true);
+        assert!(!answer);
         assert!(prompts.contains("Please answer y or n."));
-    }
-
-    #[test]
-    fn three_nonsense_answers_fall_back_to_the_default() {
         // A prompt must not become an inescapable loop.
-        let (_, encrypt, _) = answer("\nwhat\neh\nhmm\n", "x", true);
-        assert!(encrypt);
+        assert!(yes("what\neh\nhmm\n", true).0);
     }
 
     #[test]
     fn end_of_input_takes_the_default() {
-        let (name, encrypt, _) = answer("", "my-documents", true);
-        assert_eq!(name, "my-documents");
-        assert!(encrypt);
-    }
-
-    #[test]
-    fn no_encrypt_is_not_re_asked() {
-        // --no-encrypt is an answer already.
-        let (_, encrypt, prompts) = answer("\n", "x", false);
-        assert!(!encrypt);
-        assert!(!prompts.contains("Encrypt"));
+        assert_eq!(name_of("", "my-documents"), "my-documents");
+        assert!(yes("", true).0);
     }
 
     #[test]
@@ -610,30 +560,15 @@ mod tests {
 
     #[test]
     fn an_existing_git_directory_does_not_block_scaffolding() {
-        let temp = match tempfile::tempdir() {
-            Ok(temp) => temp,
-            Err(err) => panic!("{err}"),
-        };
-        match std::fs::create_dir(temp.path().join(".git")) {
-            Ok(()) => {}
-            Err(err) => panic!("{err}"),
-        }
-        match unscaffoldable(temp.path()) {
-            Ok(None) => {}
-            other => panic!("expected a .git-only directory to be usable, got {other:?}"),
-        }
+        let temp = tempfile::tempdir().expect("temp");
+        std::fs::create_dir(temp.path().join(".git")).expect("mkdir");
+        assert!(matches!(unscaffoldable(temp.path()), Ok(None)));
     }
 
     #[test]
     fn a_non_empty_directory_is_refused() {
-        let temp = match tempfile::tempdir() {
-            Ok(temp) => temp,
-            Err(err) => panic!("{err}"),
-        };
-        match std::fs::write(temp.path().join("notes.md"), "hello") {
-            Ok(()) => {}
-            Err(err) => panic!("{err}"),
-        }
+        let temp = tempfile::tempdir().expect("temp");
+        std::fs::write(temp.path().join("notes.md"), "hello").expect("write");
         match unscaffoldable(temp.path()) {
             Ok(Some(problem)) => assert!(problem.contains("not empty"), "{problem}"),
             other => panic!("expected a refusal, got {other:?}"),

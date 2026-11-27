@@ -2,43 +2,40 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! `fjord init --adopt` — make a Fjord repository of a directory that already has files. RFC 0002.
+//! `fjord init --adopt` — make a Fjord repository (format version 2) of a directory that already has files. RFC 0002.
 //!
-//! The plan is `fjord_core::adopt::plan_adopt`'s, the same one every client will ask; this module finds
-//! out what is in the directory, decides what the flags mean, writes the plan, and commits it.
+//! The plan is `fjord_core::adopt::v2::plan_adopt`'s; this module finds out what is in the directory, decides what the
+//! flags mean, writes the plan, and commits it.
 //!
 //! The rules it keeps:
 //!
-//! - **It writes over nothing.** A new file is created exclusively; `.gitattributes` and `.gitignore` are
-//!   the only two that are ever changed, and only by adding lines at their end.
-//! - **It commits only what it wrote.** In a repository that is already there it stages and commits those
-//!   paths and nothing else, so a person's uncommitted work stays uncommitted. Where there is no
-//!   repository it makes one, and commits only Fjord's files too: the person's own are theirs to add.
-//! - **Plaintext never gets into an encrypted vault unrecorded.** Encrypting a directory that already holds
-//!   files (`--encrypt-existing`) begins a checkout (spec §6.6) *before* the vault's manifest exists, and
-//!   makes no commit: nothing can be committed until `fjord encrypt <vault>` ends it.
+//! - **It writes over nothing.** A new file is created exclusively; `.gitattributes` and `.gitignore` are the only two
+//!   that are ever changed, and only by adding lines at their end.
+//! - **It commits only what it wrote.** In a repository that is already there it stages and commits those paths and
+//!   nothing else, so a person's uncommitted work stays uncommitted. Where there is no repository it makes one, and
+//!   commits only Fjord's files too: the person's own are theirs to add.
+//! - **Plaintext never gets into an encrypted repository unrecorded.** Encrypting a directory that already holds files
+//!   (`--encrypt-existing`) begins a checkout (spec §6.6) *before* `fjord.json` exists, says first that git's history
+//!   keeps what was committed, and makes no commit: nothing can be committed until `fjord encrypt .` ends it.
 
 use crate::cli::{ExitCode, GlobalArgs, InitArgs};
-use crate::cmd::{checkout, usage, Style};
+use crate::cmd::init::Key;
+use crate::cmd::{checkout, convert, plural, usage, Style};
 use crate::git::{Git, DEFAULT_BRANCH};
 use anyhow::{Context, Result};
-use fjord_core::adopt::{self, AdoptError, AdoptKind, AdoptedVault, Adoption};
-use fjord_core::scaffold::{self, FileChange, SiteEngine, JOURNAL_VAULT, PUBLIC_VAULT};
+use fjord_core::adopt::{self, v2};
+use fjord_core::listing::{REPOSITORY_MACHINERY, ROOT_README};
+use fjord_core::scaffold::{self, FileChange, SiteEngine};
 use fjord_core::scalar;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
-    if global.identity.is_some() {
-        return Ok(usage(
-            "an identity cannot be registered here. Add the key afterwards with `fjord key add`",
-        ));
-    }
     let target = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
     if !target.is_dir() {
         return Ok(usage(format!(
-            "{} is not a directory. `--adopt` makes a repository of a directory that already has \
-             files; without it `fjord init` makes a new one",
+            "{} is not a directory. `--adopt` makes a repository of a directory that already has files; without it \
+             `fjord init` makes a new one",
             target.display()
         )));
     }
@@ -49,107 +46,116 @@ pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
     let gitattributes = read_text(&root, ".gitattributes", &existing)?;
     let gitignore = read_text(&root, ".gitignore", &existing)?;
 
-    // What kind, which engine, and which directories.
     let kind_name = args.kind.as_deref().unwrap_or("drive");
-    if args.no_encrypt && args.encrypt_existing {
+    if kind_name == "ssg" && (args.encrypt || args.encrypt_existing || args.no_encrypt) {
         return Ok(usage(
-            "--no-encrypt and --encrypt-existing disagree: one leaves the files readable, the other \
-             encrypts them. Give one",
+            "a site is never encrypted: it is published (spec §3.1), so --encrypt, --encrypt-existing and --no-encrypt \
+             do not apply",
         ));
     }
-    if kind_name == "ssg" && args.encrypt_existing {
-        return Ok(usage(
-            "a site's content is never encrypted: it is published (spec §3.1), so --encrypt-existing \
-             has nothing to do",
-        ));
+    if kind_name != "ssg" && args.engine.is_some() {
+        return Ok(usage("--engine is for --kind ssg"));
     }
     let detected = adopt::detect_site(&existing);
-    let kind =
-        match kind_name {
-            "journal" => AdoptKind::Journal,
-            "ssg" => {
-                let engine = match args.engine.as_deref() {
-                    Some(name) => SiteEngine::parse(name),
-                    None => detected.as_ref().map(|site| site.engine),
-                };
-                match engine {
-                    Some(engine) => AdoptKind::Ssg(engine),
-                    None => return Ok(usage(
-                        "--kind ssg needs --engine astro or --engine jekyll: no engine's files \
-                         (astro.config.*, _config.yml) were found here to tell which",
-                    )),
+    let kind = match kind_name {
+        "journal" => v2::AdoptKind::Journal,
+        "ssg" => {
+            let engine = match args.engine.as_deref() {
+                Some(name) => SiteEngine::parse(name),
+                None => detected.as_ref().map(|site| site.engine),
+            };
+            match engine {
+                Some(engine) => v2::AdoptKind::Site(engine),
+                None => {
+                    return Ok(usage(
+                        "--kind ssg needs --engine astro or --engine jekyll: no engine's files (astro.config.*, \
+                         _config.yml) were found here to tell which",
+                    ))
                 }
             }
-            _ => AdoptKind::Drive,
-        };
-
-    let paths: Vec<String> = match (kind, args.vault.is_empty()) {
-        (_, false) => args.vault.clone(),
-        (AdoptKind::Ssg(engine), true) => match detected.filter(|site| site.engine == engine) {
-            Some(site) => vec![site.content.to_string()],
-            None => {
-                return Ok(usage(
-                    "name the folder the site's content is in with --vault, such as \
-                     `--vault src/content`",
-                ))
-            }
-        },
-        (AdoptKind::Journal, true) => vec![default_vault(JOURNAL_VAULT, &existing)],
-        (AdoptKind::Drive, true) => vec![default_vault(PUBLIC_VAULT, &existing)],
+        }
+        _ => v2::AdoptKind::Drive,
     };
-
-    let mut vaults = Vec::new();
-    for path in &paths {
-        let key = path.trim_end_matches('/');
-        let holds_files = existing
-            .iter()
-            .any(|there| there.starts_with(&format!("{key}/")));
-        let encrypted = match kind {
-            AdoptKind::Ssg(_) => false,
-            _ if args.encrypt_existing => true,
-            _ if args.no_encrypt => false,
-            // A journal is private by nature, so a new one is encrypted. One that is a directory of notes
-            // already is a choice about those notes, and it is not made silently either way.
-            AdoptKind::Journal if holds_files => {
-                return Ok(usage(format!(
-                    "{key} already has files in it, so whether the journal is encrypted is yours to \
-                     say. `--no-encrypt` leaves them readable as they are; `--encrypt-existing` \
-                     encrypts them (they stay in the clear until `fjord encrypt` checks them in, and \
-                     git's history keeps what was committed)"
-                )))
+    let content =
+        match (&args.content, kind) {
+            (Some(content), _) => Some(content.trim_end_matches('/').to_string()),
+            (None, v2::AdoptKind::Site(engine)) => {
+                match detected.filter(|site| site.engine == engine) {
+                Some(site) => Some(site.content.to_string()),
+                None => {
+                    return Ok(usage(
+                    "name the folder the site's content is in with --content, such as `--content src/content`",
+                ))
+                }
             }
-            AdoptKind::Journal => true,
-            AdoptKind::Drive => false,
+            }
+            (None, _) => None,
         };
-        vaults.push(AdoptedVault {
-            path: key.to_string(),
-            encrypted,
-        });
-    }
+
+    // Whether anything would have to be encrypted: every file but the four spec §6.5 keeps in the clear.
+    let holds_files = existing
+        .iter()
+        .any(|path| !REPOSITORY_MACHINERY.contains(&path.as_str()) && path != ROOT_README);
+    let encrypt = match kind {
+        v2::AdoptKind::Site(_) => false,
+        _ if args.encrypt_existing => true,
+        _ if args.no_encrypt => false,
+        _ if args.encrypt && holds_files => {
+            return Ok(usage(
+                "there are files here already. `--encrypt-existing` encrypts them (they stay in the clear until `fjord \
+                 encrypt .` checks them in, and git's history keeps what was committed)",
+            ))
+        }
+        // A journal is private by nature, so a new one is encrypted. One that is a directory of notes already is a
+        // choice about those notes, and it is not made silently either way.
+        v2::AdoptKind::Journal if holds_files => {
+            return Ok(usage(
+                "there are files here already, so whether the journal is encrypted is yours to say. `--no-encrypt` \
+                 leaves them readable as they are; `--encrypt-existing` encrypts them (they stay in the clear until \
+                 `fjord encrypt .` checks them in, and git's history keeps what was committed)",
+            ))
+        }
+        v2::AdoptKind::Journal => true,
+        v2::AdoptKind::Drive => args.encrypt,
+    };
+    let key = match encrypt {
+        true => match Key::for_new_repository(global, &root)? {
+            Ok(key) => Some(key),
+            Err(code) => return Ok(code),
+        },
+        false => None,
+    };
 
     let name = args.name.clone().unwrap_or_else(|| {
         root.file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "Fjord".to_string())
     });
-    let adoption = Adoption {
+    let adoption = v2::Adoption {
         repository_name: name,
         generator: concat!("fjord ", env!("CARGO_PKG_VERSION")).to_string(),
         kind,
-        vaults,
+        content: content.clone(),
+        encryption: match &key {
+            Some(key) => scaffold::v2::Encryption::To(key.recipient.clone()),
+            None => scaffold::v2::Encryption::Plaintext,
+        },
     };
-    let vault_ids: Vec<String> = adoption.vaults.iter().map(|_| scalar::new_ulid()).collect();
-    let plan = match adopt::plan_adopt(
+    let plan = match v2::plan_adopt(
         &adoption,
         &scalar::new_ulid(),
         &scalar::now_rfc3339_utc(),
-        &vault_ids,
         &existing,
         gitattributes.as_deref(),
         gitignore.as_deref(),
     ) {
         Ok(plan) => plan,
-        Err(error) => return Ok(usage(explain(&error))),
+        Err(v2::AdoptError::AlreadyFjord) => {
+            return Ok(usage(
+                "this directory already has a fjord.json, so it is a Fjord repository already",
+            ))
+        }
+        Err(error) => return Ok(usage(error)),
     };
 
     // Checked before writing, so a missing git never leaves a repository half-made.
@@ -159,20 +165,53 @@ pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
         );
     }
 
-    // Encrypting what is already there: a checkout first, then everything else.
-    let checkouts: Vec<&str> = plan
-        .vaults
-        .iter()
-        .filter(|vault| vault.encrypted && vault.holds_files)
-        .map(|vault| vault.path.as_str())
-        .collect();
-    for (index, vault) in checkouts.iter().enumerate() {
-        if let Err(error) = checkout::begin_adopted(&root, vault) {
-            for begun in &checkouts[..index] {
-                checkout::abandon_adopted(&root, begun);
+    // Encrypting what is already there goes through a checkout, which `fjord encrypt .` ends by encrypting every file.
+    let checkout_needed = plan.needs_checkout();
+    if checkout_needed {
+        let git = Git::new(&root);
+        if Git::is_available() {
+            if let Some(problem) = convert::ignored_would_be_encrypted(&git.ignored_paths()?) {
+                return Ok(usage(problem));
             }
-            return Err(error).context("could not begin the checkout, so nothing was written");
+            if git.is_repository() && git.has_staged()? {
+                return Ok(usage(
+                    "changes are staged, and the next commit would record them in the clear. Commit or unstage them \
+                     first",
+                ));
+            }
         }
+        let files = match convert::files_to_encrypt(&root)? {
+            Ok(files) => files,
+            Err(problem) => return Ok(usage(problem)),
+        };
+        // Said before anything is written, and whatever else is printed (spec §6.5, §6.6).
+        eprintln!(
+            "  {} will be encrypted by `fjord encrypt .`. Every version git already holds stays readable in its history, \
+             and only a new repository, or rewriting history, removes it (spec §11.4).",
+            plural(files.len(), "file", "files")
+        );
+        if plan.readme_stays_readable {
+            eprintln!(
+                "  README.md stays in the clear, readable by anyone who can read the repository."
+            );
+        }
+        let rules = convert::ignore_rules(&files);
+        if !rules.is_empty() {
+            eprintln!(
+                "  These are encrypted too, and stop having any effect: {}.",
+                rules.join(", ")
+            );
+        }
+    }
+
+    // The key first: a repository must never be written for a key that was not kept.
+    if let Some(key) = &key {
+        key.save()?;
+    }
+    // The checkout's record before `fjord.json` says encrypted (spec §6.6 (4)).
+    if checkout_needed {
+        checkout::begin_adopted(&root, "")
+            .context("could not begin the checkout, so nothing was written")?;
     }
 
     let mut written: Vec<&str> = Vec::new();
@@ -195,15 +234,14 @@ pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
         if let Err(error) = result {
             return Err(error).with_context(|| {
                 format!(
-                    "could not write {} (written before it: {}). Nothing that was there was changed \
-                     but {}",
+                    "could not write {} (written before it: {}). Nothing that was there was changed but \
+                     `.gitattributes` and `.gitignore`, which only gain lines",
                     file.path,
                     if written.is_empty() {
                         "nothing".to_string()
                     } else {
                         written.join(", ")
                     },
-                    "`.gitattributes` and `.gitignore`, which only gain lines"
                 )
             });
         }
@@ -217,11 +255,11 @@ pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
         if !git.is_repository() {
             git.init(DEFAULT_BRANCH)?;
         }
-        if checkouts.is_empty() {
+        if !checkout_needed {
             let paths: Vec<&str> = plan.files.iter().map(|file| file.path.as_str()).collect();
             git.add_paths(&paths).with_context(|| {
-                "the repository was made, but git did not take its files. Fix the problem below, \
-                 then stage and commit the files listed by `fjord verify`"
+                "the repository was made, but git did not take its files. Fix the problem below, then stage and commit \
+                 them"
             })?;
             git.commit_paths("Adopt as a Fjord repository", &paths)?;
             committed = true;
@@ -235,62 +273,35 @@ pub fn run(args: &InitArgs, global: &GlobalArgs) -> Result<ExitCode> {
                 "path": root.display().to_string(),
                 "kind": kind_name,
                 "adopted": true,
-                "vaults": plan.vaults.iter().map(|vault| json!({
-                    "path": vault.path,
-                    "encrypted": vault.encrypted,
-                    "holdsFiles": vault.holds_files,
-                    "checkout": vault.encrypted && vault.holds_files,
-                })).collect::<Vec<_>>(),
+                "encrypted": key.is_some(),
+                "content": content,
+                "recipient": key.as_ref().map(|key| key.recipient.clone()),
+                "identity": key.as_ref().map(|key| key.identity.clone()),
                 "files": plan.files.iter().map(|file| json!({
                     "path": file.path,
                     "change": match file.change { FileChange::Create => "created", FileChange::Append => "appended" },
                 })).collect::<Vec<_>>(),
+                "toEncrypt": plan.to_encrypt,
+                "checkout": checkout_needed,
                 "committed": committed,
             })
         );
     } else if !global.quiet {
-        report(&root, &plan, &checkouts, committed, Style::detect());
+        report(&root, &plan, key.as_ref(), committed, Style::detect());
     }
     Ok(ExitCode::Ok)
 }
 
-/// The vault to adopt when none is named: `preferred`, which is the directory of that name if there is one
-/// (a `journal/` that is already there is plainly the journal), else a name that is free. Only a *file*
-/// of that name gets in the way.
-fn default_vault(preferred: &str, existing: &[String]) -> String {
-    if existing.iter().any(|path| path == preferred) {
-        scaffold::free_vault_name(preferred, existing)
-    } else {
-        preferred.to_string()
-    }
-}
-
-/// What the person is told, in words.
-fn explain(error: &AdoptError) -> String {
-    match error {
-        AdoptError::AlreadyFjord => {
-            "this directory already has a fjord.json, so it is a Fjord repository already"
-                .to_string()
-        }
-        other => other.to_string(),
-    }
-}
-
-fn report(root: &Path, plan: &adopt::AdoptPlan, checkouts: &[&str], committed: bool, style: Style) {
+fn report(root: &Path, plan: &v2::AdoptPlan, key: Option<&Key>, committed: bool, style: Style) {
     println!(
-        "  {} in {}",
+        "  {} in {}  {}",
         style.good("adopted as a Fjord repository"),
-        root.display()
+        root.display(),
+        style.dim(match key {
+            Some(_) => "encrypted",
+            None => "plaintext",
+        })
     );
-    println!();
-    for vault in &plan.vaults {
-        let state = match (vault.encrypted, vault.holds_files) {
-            (true, true) => "encrypted · files in the clear until checked in",
-            (true, false) => "encrypted · no recipients yet",
-            (false, _) => "plaintext",
-        };
-        println!("    {:<20}{}", format!("{}/", vault.path), style.dim(state));
-    }
     println!();
     for file in &plan.files {
         let what = match file.change {
@@ -304,30 +315,14 @@ fn report(root: &Path, plan: &adopt::AdoptPlan, checkouts: &[&str], committed: b
         "  {}",
         style.dim("Nothing that was there was changed, but lines added at the end of a file marked \"added to\".")
     );
-    if !checkouts.is_empty() {
+    if let Some(key) = key {
+        println!();
+        key.report(style);
+    }
+    if plan.needs_checkout() {
         println!();
         println!(
-            "  {} Every version of these files that git already holds stays readable in its history,",
-            style.warning("note:")
-        );
-        println!("  and only a new repository, or rewriting history, removes it (spec §11.4).");
-        println!();
-        println!(
-            "  The files in {} are in the clear until you check them in:",
-            checkouts.join(", ")
-        );
-        println!();
-        println!("      age-keygen -o ~/.config/fjord/identity.txt");
-        println!(
-            "      age-keygen -y ~/.config/fjord/identity.txt >> {}/recipients.txt",
-            checkouts[0]
-        );
-        for vault in checkouts {
-            println!("      fjord encrypt {vault}");
-        }
-        println!();
-        println!(
-            "  {}",
+            "  The files are in the clear until you check them in:\n\n      fjord encrypt .\n\n  {}",
             style.dim("Nothing can be committed until then, so nothing was.")
         );
     } else if committed {

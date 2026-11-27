@@ -529,37 +529,15 @@ pub fn encrypt_repository(
                 "changes are staged, and the next commit would record them in the clear. Commit or unstage them first",
             ));
         }
-        // Everything on disk is encrypted: a file git ignores would enter the history, encrypted, unasked.
-        let ignored: Vec<String> = git
-            .ignored_paths()?
-            .into_iter()
-            .filter(|path| {
-                let leaf = path.rsplit('/').next().unwrap_or(path);
-                !path.starts_with(&format!("{RESERVED_DIRECTORY}/")) && !checkout::is_noise(leaf)
-            })
-            .collect();
-        if !ignored.is_empty() {
-            return Ok(usage(format!(
-                "git ignores {} here ({}). Everything in an encrypted repository is encrypted and committed, these too. \
-                 Move or delete them, or stop ignoring them, then run this again",
-                plural(ignored.len(), "path", "paths"),
-                named(&ignored)
-            )));
+        if let Some(problem) = ignored_would_be_encrypted(&git.ignored_paths()?) {
+            return Ok(usage(problem));
         }
     }
     let files = match files_to_encrypt(root)? {
         Ok(files) => files,
         Err(problem) => return Ok(usage(problem)),
     };
-    // Read after the guard, these can let a file back in, so they are encrypted with everything else and stop applying.
-    let rules: Vec<String> = files
-        .iter()
-        .filter(|path| {
-            let leaf = path.rsplit('/').next().unwrap_or(path);
-            matches!(leaf, ".gitignore" | ".gitattributes")
-        })
-        .cloned()
-        .collect();
+    let rules = ignore_rules(&files);
 
     let question = format!(
         "Encrypt {} to {recipient}?",
@@ -838,9 +816,44 @@ fn named(paths: &[String]) -> String {
     said
 }
 
+/// Why a repository holding files git ignores is not encrypted: everything in an encrypted repository is encrypted, so
+/// they would enter the history, encrypted, unasked. The client's own state, and the files a check-in removes, do not
+/// count.
+pub(crate) fn ignored_would_be_encrypted(ignored: &[String]) -> Option<String> {
+    let ignored: Vec<String> = ignored
+        .iter()
+        .filter(|path| {
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            !path.starts_with(&format!("{RESERVED_DIRECTORY}/")) && !checkout::is_noise(leaf)
+        })
+        .cloned()
+        .collect();
+    (!ignored.is_empty()).then(|| {
+        format!(
+            "git ignores {} here ({}). Everything in an encrypted repository is encrypted and committed, these too. \
+             Move or delete them, or stop ignoring them, then run this again",
+            plural(ignored.len(), "path", "paths"),
+            named(&ignored)
+        )
+    })
+}
+
+/// The ignore and attribute files below the root among `files`. Read after the guard, they could let a file back in, so
+/// they are encrypted with everything else and stop applying.
+pub(crate) fn ignore_rules(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|path| {
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            matches!(leaf, ".gitignore" | ".gitattributes")
+        })
+        .cloned()
+        .collect()
+}
+
 /// Every file encrypting the repository would encrypt: all but git's, `.fjord/` and the four spec §6.5 keeps in the
 /// clear. Or why one of them cannot be.
-fn files_to_encrypt(root: &Path) -> Result<std::result::Result<Vec<String>, String>> {
+pub(crate) fn files_to_encrypt(root: &Path) -> Result<std::result::Result<Vec<String>, String>> {
     let mut files = Vec::new();
     let mut pending = vec![String::new()];
     while let Some(directory) = pending.pop() {

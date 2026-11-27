@@ -117,12 +117,17 @@ pub struct InitArgs {
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Make the vault plaintext: a drive's Private vault, or a journal's (a journal is encrypted unless
-    /// this is given). Not for a site, whose content is never encrypted.
+    /// Encrypt the repository, to the key of your identity (`--identity`, or the default one, made now
+    /// if there is none). A journal is encrypted without it; a drive is plaintext without it. Not for a
+    /// site, which is never encrypted.
+    #[arg(long, conflicts_with = "no_encrypt")]
+    pub encrypt: bool,
+
+    /// Keep the repository plaintext: for a journal, which is encrypted unless this is given.
     #[arg(long)]
     pub no_encrypt: bool,
 
-    /// What the repository is for (spec §3.1): a drive of vaults and folders, a journal of dated
+    /// What the repository is for (spec §3.1): a drive of files and folders, a journal of dated
     /// entries, or the content of a static site. Defaults to a drive.
     #[arg(long, value_name = "KIND", value_parser = ["drive", "journal", "ssg"])]
     pub kind: Option<String>,
@@ -133,21 +138,24 @@ pub struct InitArgs {
 
     /// Make a Fjord repository of a directory that already has files (RFC 0002).
     ///
-    /// Writes over nothing: `fjord.json`, each vault's manifest, and lines appended to `.gitattributes`
-    /// (and `.gitignore`, where something is encrypted) are all it adds. It commits only those files.
+    /// Writes over nothing: `fjord.json`, and lines appended to `.gitattributes` (and `.gitignore`, where
+    /// the repository is encrypted), are all it adds. It commits only those files.
     #[arg(long)]
     pub adopt: bool,
 
-    /// With `--adopt`: a directory to make a vault of, at any depth (`notes`, `src/content`). Repeat for
-    /// several in a drive. A journal or a site has one; a site's is found from its engine's files if
-    /// this is left out.
+    /// With `--adopt`: the folder that holds the content (`src/content`), at any depth. A site's is found
+    /// from its engine's files if this is left out; otherwise the whole directory is the content.
     #[arg(long, value_name = "DIR")]
+    pub content: Option<String>,
+
+    /// Version 1 made vaults; a version 2 repository has none.
+    #[arg(long, hide = true, value_name = "DIR")]
     pub vault: Vec<String>,
 
-    /// With `--adopt`: encrypt a directory that already has files in it. The files are in the clear
-    /// until `fjord encrypt <vault>` checks them in (spec §6.6), nothing can be committed meanwhile, and
-    /// git's history keeps every version already committed.
-    #[arg(long)]
+    /// With `--adopt`: encrypt a directory that already has files. The files are in the clear until
+    /// `fjord encrypt .` checks them in (spec §6.6), nothing can be committed meanwhile, and git's
+    /// history keeps every version already committed.
+    #[arg(long, conflicts_with = "no_encrypt")]
     pub encrypt_existing: bool,
 
     /// Skip `git init` and the first commit.

@@ -68,14 +68,14 @@ which you can, and which is the whole point of the format.
 ## Quick start
 
 ```bash
-fjord init my-documents
+fjord init my-documents --encrypt   # makes your identity if you have none, outside the repository
 cd my-documents
-fjord key new                    # an identity, kept outside the repository
-fjord key add <public-key> --vault Private
-fjord new Private/Inbox/first.md
+fjord new Inbox/first               # an encrypted document, opened in your editor
 git remote add origin git@github.com:you/Fjord.git
-fjord sync                       # commits, pushes, and sets up tracking
+fjord sync                          # commits, pushes, and sets up tracking
 ```
+
+Leave `--encrypt` out for a plaintext drive.
 
 ## Commands at a glance
 
@@ -120,7 +120,7 @@ Each command has its own section below. Every command takes the options listed u
 A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
 §2, §6). `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt`, `decrypt`, `sync` and `key new`, `show` and `replace`
 work in it. `rekey`, `vault`, `key add`, `list` and `remove`, `export`, `import` and `verify --fix` are for version 1 and
-refuse it. `fjord init` still makes version 1.
+refuse it. `fjord init` makes version 2.
 
 Writing to an encrypted one needs your identity (`--identity`, or `~/.config/fjord/identity.txt`), holding the repository's
 recipient: what is written can then be read back, and is written to no other key. A commit Fjord makes there refuses while
@@ -128,108 +128,95 @@ any file is in the clear, a `.gitignore` below the root among them.
 
 ### `fjord init [path]`
 
-Creates a conforming repository with a `Public` vault (plaintext) and a
-`Private` vault (encrypted), initialises git on `main`, and makes the first
-commit. It also writes a `README.md` explaining the whole format, so the
-repository is comprehensible to anyone who clones it without Fjord
-installed.
+Creates a conforming repository of format version 2: one `fjord.json`, no vaults, encrypted as a whole to one key or not
+at all. It initialises git on `main` and makes the first commit, and writes a `README.md` that says what the repository
+is, so that it is understood by anyone who clones it without Fjord.
 
-**It never writes over existing files.** The target must not exist, be
-empty, or contain nothing but a `.git` directory — so `git init && fjord
-init` works, and `fjord init` over your notes does not. To make a repository
-of a directory that already has files, use [`--adopt`](#adopting-a-directory-that-already-has-files).
+**It never writes over existing files.** The target must not exist, be empty, or contain nothing but a `.git` directory —
+so `git init && fjord init` works, and `fjord init` over your notes does not. To make a repository of a directory that
+already has files, use [`--adopt`](#adopting-a-directory-that-already-has-files).
 
-A fresh `Private` vault has **no recipients**, which spec §6.2 makes valid
-and deliberately unwritable. `fjord verify` reports `W602` until you add a
-key; that is expected, not a fault. Fix it with `fjord key new` followed by
-`fjord key add`, or with the two `age-keygen` commands the generated
-`README.md` gives.
+A drive is plaintext unless `--encrypt` is given, and starts with a `welcome.md`. A journal is encrypted unless
+`--no-encrypt` is given. A site is never encrypted.
 
 | Flag | Effect |
 | --- | --- |
 | `--name <text>` | Repository display name. Defaults to the directory name. |
-| `--no-encrypt` | Make the vault plaintext: a drive's `Private`, or a journal's (a journal is encrypted unless this is given). Refused for a site, whose content is never encrypted. |
+| `--encrypt` | Encrypt the repository to your key. Refused for a site. |
+| `--no-encrypt` | Keep it plaintext: for a journal, which is encrypted otherwise. Refused for a site. |
 | `--kind <kind>` | `drive` (the default), `journal` or `ssg`. See [Repository kinds](#repository-kinds). |
 | `--engine <engine>` | `astro` or `jekyll`, for `--kind ssg`. |
 | `--adopt` | Make a repository of a directory that already has files. See [Adopting](#adopting-a-directory-that-already-has-files). |
-| `--vault <dir>` | With `--adopt`: a directory to make a vault of, at any depth (`notes`, `src/content`). Repeat for several in a drive. |
+| `--content <dir>` | With `--adopt`: the folder that holds the content, at any depth (`src/content`). |
 | `--encrypt-existing` | With `--adopt`: encrypt a directory that already has files in it, through a checkout. |
 | `--no-git` | Skip `git init` and the first commit. |
 | `--no-input` | Never prompt; take every default. |
 | `--json` | Machine-readable summary of what was created. |
 
-`fjord.json` records `"generator": "fjord <version>"` — the version of the
-binary that ran, the same string `fjord --version` prints. It is useful for
-working out which version made a repository. Two things to know about it:
-it is written once, by `init`, and never updated, so it names the creator
-and not the last tool to touch the repository; and, like the rest of
-`fjord.json`, it is visible to anyone who can read the repository, including
-the git host, so it tells them which version you run (spec §11.2).
+**The key.** An encrypted repository is made for the first key of the identity given with `--identity <path>` (or
+`--identity -`, on stdin), else of the default identity, `~/.config/fjord/identity.txt`; if there is none, one is made
+there, readable only by you. The identity is saved before anything of the repository is written, is never put inside a
+Fjord repository (spec §11.3), and an existing one is never replaced. **Back it up: there is no recovery service**, and
+without it nothing in the repository can be read. A plaintext repository needs no identity, and ignores one.
 
-On a terminal it asks for the repository name and whether to encrypt
-`Private`, writing the prompts to stderr so `--json` on stdout stays
-parseable. Anywhere else — a pipe, a CI job, or with `--no-input` — it takes
-the defaults without asking.
+`fjord.json` records `"generator": "fjord <version>"` — the version of the binary that ran, the same string
+`fjord --version` prints. It is useful for working out which version made a repository. Two things to know about it: it
+is written once, by `init`, and never updated, so it names the creator and not the last tool to touch the repository; and,
+like the rest of `fjord.json`, it is visible to anyone who can read the repository, including the git host, so it tells
+them which version you run (spec §11.2).
+
+On a terminal it asks for the repository name and whether to encrypt, writing the prompts to stderr so `--json` on stdout
+stays parseable. Anywhere else — a pipe, a CI job, or with `--no-input` — it takes the defaults without asking.
 
 #### Repository kinds
 
-A repository's kind (spec §3.1, `"kind"` in `fjord.json`) says what it is for, and so how a client
-such as Fjord Web presents it. It changes no file's meaning: every repository can still be read as a
-drive, and `fjord verify` does not fail a kind it does not know.
+A repository's kind (spec §3.1, `"kind"` in `fjord.json`) says what it is for, and so how a client such as Fjord Web
+presents it. It changes no file's meaning: every repository can still be read as a drive, and `fjord verify` does not fail
+a kind it does not know.
 
-- **`drive`** is what `init` has always made: `Public` and `Private`. No `kind` is written.
-- **`journal`** is one vault, `journal/`, of dated entries, **encrypted unless `--no-encrypt` is
-  given**: a journal is personal (spec §3.1). The vault names its files by id inside a tar
-  container, and entries are filed in a folder for each day, whose names are not encrypted, so the days with
-  entries can be seen (spec §11.2); it has no recipients yet, so `verify` reports `W602` until a key is added. With
-  `--no-encrypt` the entry `fjord new` writes (with no path, dated now in this machine's time zone;
-  spec §8.1 keeps the local offset) is at `journal/YYYY-MM-DD/hh-mm.md`.
-- **`ssg`** is a static site: one plaintext vault, `content/`, for its posts, and the engine's own
-  project around it: `package.json`, `astro.config.mjs` and `src/` for Astro, or `_config.yml`,
-  `Gemfile` and `_layouts/` for Jekyll, set up to read their posts from `content/`. A site's content
-  is never encrypted, because a site is published. `--engine` is required; on a terminal `init`
-  asks for it.
+- **`drive`** is files and folders. No `kind` is written.
+- **`journal`** is dated entries at the root, **encrypted unless `--no-encrypt` is given**: a journal is personal (spec
+  §3.1). Encrypted, its files are named by id inside a tar container, and entries are filed in a folder for each day,
+  whose names are not encrypted, so the days with entries can be seen (spec §11.2). `fjord new` with no path writes
+  today's entry, dated now in this machine's time zone (spec §8.1 keeps the local offset), at `YYYY-MM-DD/hh-mm.md`.
+- **`ssg`** is a static site: its posts in `content/`, which `fjord.json` names as the content, and the engine's own
+  project around it: `package.json`, `astro.config.mjs` and `src/` for Astro, or `_config.yml`, `Gemfile` and `_layouts/`
+  for Jekyll, set up to read their posts from `content/`. A site is never encrypted, because a site is published.
+  `--engine` is required; on a terminal `init` asks for it.
 
-A flag for another kind (`--engine` without `--kind ssg`, `--no-encrypt` with `--kind ssg`) is refused
-rather than ignored. Exits `2`.
+A flag for another kind (`--engine` without `--kind ssg`, `--encrypt` with `--kind ssg`) is refused rather than ignored.
+Exits `2`. `--vault`, which made version 1 vaults, is refused and says what replaced it.
 
 #### Adopting a directory that already has files
 
-`fjord init --adopt [path]` turns a directory you already have into a Fjord repository (RFC 0002).
-It **writes over nothing**: it adds `fjord.json`, each vault's `fjord.vault.json`, and lines at the end
-of `.gitattributes` (spec §9's merge guard) and, where something is encrypted, `.gitignore`. It never
-moves, renames or rewrites a file, and it writes no starter note or `README.md`.
+`fjord init --adopt [path]` turns a directory you already have into a Fjord repository (RFC 0002). It **writes over
+nothing**: it adds `fjord.json` and lines at the end of `.gitattributes` (spec §9's merge guard) and, where the repository
+is encrypted, `.gitignore` (§6.5's guard). It never moves, renames or rewrites a file, and it writes no starter note or
+`README.md`.
 
-- **Which directories are vaults** is yours to say: `--vault notes`, repeated for a drive, any depth
-  (`--vault src/content`). With none named, a drive gets a new, empty `Public`, a journal uses
-  `journal/`, and a site uses the folder its engine reads its content from.
-- **A site** (`--kind ssg`) is found from its engine's files: `astro.config.*` means Astro, whose
-  content is `src/content`; `_config.yml` means Jekyll, whose posts are `_posts`. Anything else needs
-  `--engine` and `--vault`. The engine's own files and the posts are not touched, and a site's vault is
-  never encrypted.
-- **Git.** In a git repository it does not run `git init`, and its commit holds **only the files it
-  wrote**: your uncommitted work stays uncommitted. Otherwise it makes the repository and commits those
-  files only. `--no-git` skips both.
-- **A journal** adopted into a directory that is empty or new is encrypted, as a new one is. One that
-  already holds notes is yours to decide: `--no-encrypt` leaves them readable as they are, and
-  `--encrypt-existing` encrypts them. With neither, `init` exits `2` and writes nothing.
-- **`--encrypt-existing`** makes the vault encrypted over the files already in it. They are plaintext
-  until they are checked in, so it begins a **checkout** (spec §6.6) before it writes anything, and it
-  makes **no commit**: nothing can be committed until the checkout ends. Add a key (`fjord key add`),
-  then `fjord encrypt <vault>` encrypts every file, checks each reads back, and removes the plaintext.
-  **git's history keeps every version already committed**, readable by anyone who can read the
-  repository (spec §11.4); only a new repository, or rewriting history, removes them. `init` says so.
+- **The content** is the whole directory, or the folder `--content` names, at any depth (`--content src/content`).
+- **A site** (`--kind ssg`) is found from its engine's files: `astro.config.*` means Astro, whose content is
+  `src/content`; `_config.yml` means Jekyll, whose posts are `_posts`. Anything else needs `--engine` and `--content`.
+  The engine's own files and the posts are not touched, and a site is never encrypted.
+- **Git.** In a git repository it does not run `git init`, and its commit holds **only the files it wrote**: your
+  uncommitted work stays uncommitted. Otherwise it makes the repository and commits those files only. `--no-git` skips
+  both.
+- **A journal** adopted into a directory with no files is encrypted, as a new one is. One that already holds notes is yours
+  to decide: `--no-encrypt` leaves them readable as they are, and `--encrypt-existing` encrypts them. With neither, `init`
+  exits `2` and writes nothing.
+- **`--encrypt-existing`** makes the repository encrypted over the files already in it. They are plaintext until they are
+  checked in, so it begins a **checkout** (spec §6.6) before it writes anything, and makes **no commit**: nothing can be
+  committed until `fjord encrypt .` encrypts every file, checks each reads back, and removes the plaintext. **git's history
+  keeps every version already committed**, readable by anyone who can read the repository (spec §11.4); only a new
+  repository, or rewriting history, removes them. `README.md` stays readable, and nested `.gitignore` and
+  `.gitattributes` files are encrypted with the rest. It says all of this first. It is refused while changes are staged,
+  while git ignores files there, and where there is a symbolic link, an `.age` file or another git repository inside.
 
-A directory that already has a `fjord.json`, a vault inside another, a name that breaks the path rules
-and a flag for another kind are refused, writing nothing. Exits `2`.
+A directory that already has a `fjord.json`, a content folder that is not there, and a flag for another kind are refused,
+writing nothing. Exits `2`.
 
-`--identity` is **not accepted here.** Registering a recipient is
-`fjord key add`, so `init` refuses the flag rather than quietly creating a
-repository you cannot write to. Exits `2` if you pass it.
-
-If git itself fails — most often because `user.name` and `user.email` are
-unset — the repository is still created, and the error says so along with
-how to finish the commit by hand. Exits `3`.
+If git itself fails — most often because `user.name` and `user.email` are unset — the repository is still created, and the
+error says so along with how to finish the commit by hand. Exits `3`.
 
 ### `fjord verify`
 
