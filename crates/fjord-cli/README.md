@@ -115,6 +115,12 @@ Each command has its own section below. Every command takes the options listed u
 
 ## Commands
 
+### Version 2 repositories
+
+A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
+§2, §6). The commands are moving to it one by one. `verify`, `ls`, `grep` and `status` read one. Every command that writes
+still refuses it.
+
 ### `fjord init [path]`
 
 Creates a conforming repository with a `Public` vault (plaintext) and a
@@ -529,6 +535,9 @@ an identity they list what they can and say what they could not read.
 | `--long` | Show size, date, and for a Fjord Doc its id and title. |
 | `-R`, `--recursive` | Recurse into subdirectories. |
 
+In a [version 2 repository](#version-2-repositories) there are no vaults: `ls` lists the repository, which in a plaintext one is
+its content directory, and in an encrypted one every file but the four kept in the clear.
+
 ### `fjord grep <pattern> [path]`
 
 Searches document contents. In an encrypted vault this decrypts every file
@@ -550,6 +559,9 @@ found in the repository" throughout this tool, and a search that found
 nothing is not a problem. Encrypted vaults your identity cannot open are
 skipped with a note on stderr, not silently.
 
+In a [version 2 repository](#version-2-repositories) the whole repository is searched. In an encrypted one only payloads are:
+a file in the clear is no document there, and `grep` names it as skipped.
+
 ### `fjord status`
 
 Repository health and sync state: vault summary, pending git changes,
@@ -563,6 +575,9 @@ file. `fjord ls --long` reads frontmatter and can tell you.
 | Flag | Effect |
 | --- | --- |
 | `--json` | Machine-readable output. |
+
+For a [version 2 repository](#version-2-repositories) the summary is one line for the repository, and `--json` carries it as
+`repository`.
 
 ### `fjord sync`
 

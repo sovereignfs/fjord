@@ -62,6 +62,22 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
         };
         println!("  {:<12}{}", vault.path, style.dim(&summary));
     }
+    if let Some(repository) = &report.repository {
+        let mut summary = match repository.encrypted {
+            // Nothing was decrypted, so no count of Docs: as for an encrypted vault.
+            Some(true) => format!("encrypted · {}", plural(repository.files, "file", "files")),
+            Some(false) => format!(
+                "plaintext · {} · {}",
+                plural(repository.docs, "doc", "docs"),
+                plural(repository.files, "file", "files")
+            ),
+            None => "encryption unreadable".to_string(),
+        };
+        if let Some(content) = &repository.content {
+            summary.push_str(&format!(" · content in {content}"));
+        }
+        println!("  {:<12}{}", "repository", style.dim(&summary));
+    }
     for record in &checked_out {
         println!(
             "  {} {} is checked out: {} decrypted in place. `fjord encrypt {}` checks it back in.",
@@ -186,6 +202,16 @@ fn render_json(
         })
         .collect();
 
+    let repository = report.repository.as_ref().map(|repository| {
+        serde_json::json!({
+            "encrypted": repository.encrypted,
+            "fileNaming": repository.file_naming,
+            "content": repository.content,
+            "docs": repository.docs,
+            "files": repository.files,
+        })
+    });
+
     let git = match git {
         Some(git) => serde_json::json!({
             "branch": git.branch,
@@ -202,6 +228,7 @@ fn render_json(
         "readOnly": report.read_only,
         "counts": { "errors": report.errors(), "warnings": report.warnings() },
         "vaults": vaults,
+        "repository": repository,
         "checkedOut": checked_out.iter().map(|record| record.vault.clone()).collect::<Vec<_>>(),
         "git": git,
     });

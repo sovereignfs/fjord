@@ -29,6 +29,8 @@ pub mod verify;
 use crate::cli::{ExitCode, GlobalArgs};
 use anyhow::{Context, Result};
 use fjord_core::crypto;
+use fjord_core::repository::Repository;
+use fjord_core::store::Layout;
 use owo_colors::OwoColorize;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -126,13 +128,13 @@ pub enum DocumentRead {
     Failed(String),
 }
 
-/// Read a vault file, decrypting it if it is a payload.
+/// Read a document's file, decrypting it if it is a payload.
 ///
 /// Decrypted content is returned in a [`Zeroizing`] buffer and never
 /// written anywhere: `ls` and `grep` look at documents without leaving a
 /// copy behind.
 pub fn read_document(
-    vault: &fjord_core::vault::Vault,
+    layout: &Layout,
     path: &Path,
     identities: Option<&crypto::Identities>,
 ) -> DocumentRead {
@@ -141,7 +143,7 @@ pub fn read_document(
         Err(err) => return DocumentRead::Failed(err.to_string()),
     };
 
-    match fjord_core::store::load(vault, &bytes, identities) {
+    match layout.load(&bytes, identities) {
         Ok(loaded) => DocumentRead::Text {
             name: loaded.name,
             bytes: loaded.plaintext,
@@ -157,6 +159,11 @@ pub fn read_document(
             fjord_core::diagnostics::Code::MalformedContainer.as_str()
         )),
     }
+}
+
+/// The version 2 repository at `root`, or `None` when this is a version 1 one (or not a repository at all).
+pub fn open_repository(root: &Path) -> Result<Option<Repository>> {
+    Repository::open(root).context("could not read the repository")
 }
 
 /// Refuse to write to a repository made by a newer Fjord.

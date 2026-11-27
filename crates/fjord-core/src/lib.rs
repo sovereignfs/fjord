@@ -60,6 +60,8 @@ pub mod crypto;
 #[cfg(feature = "native")]
 pub mod repair;
 #[cfg(feature = "native")]
+pub mod repository;
+#[cfg(feature = "native")]
 pub mod store;
 #[cfg(feature = "native")]
 pub mod vault;
