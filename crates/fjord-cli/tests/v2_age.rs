@@ -15,6 +15,15 @@ use std::process::{Command, Stdio};
 
 use common::*;
 
+/// Guard against the skip silently becoming permanent.
+#[test]
+fn the_reference_implementation_is_available_in_ci() {
+    assert!(
+        std::env::var_os("CI").is_none() || age(),
+        "CI must have the `age` binary installed: cross-validation is the test that backs the format's recovery promise"
+    );
+}
+
 fn age() -> bool {
     let found = Command::new("age")
         .arg("--version")

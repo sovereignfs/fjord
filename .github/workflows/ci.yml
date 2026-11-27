@@ -119,10 +119,11 @@ jobs:
             target
           key: interop-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 
-      # `age_interop` skips itself when the binary is absent, and asserts
-      # its presence when CI is set — so a failed install fails the job
-      # rather than quietly reducing coverage.
-      - run: cargo test --workspace --test age_interop --test id_naming
+      # `age_interop` (version 1) and `v2_age` (version 2) skip themselves
+      # when the binary is absent, and assert its presence when CI is set —
+      # so a failed install fails the job rather than quietly reducing
+      # coverage.
+      - run: cargo test --workspace --test age_interop --test v2_age --test id_naming
 
   test:
     name: test (${{ matrix.os }})
