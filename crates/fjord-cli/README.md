@@ -88,10 +88,10 @@ Each command has its own section below. Every command takes the options listed u
 | `fjord status` | Repository health and sync state. |
 | `fjord new` | Creates a document with valid frontmatter. In a journal or a site, with no path, it writes today's entry or a new post where the kind files it. |
 | `fjord open` | Decrypts a document, opens your editor, and re-encrypts only if it changed. |
-| `fjord ls` | Lists documents and vault files. |
-| `fjord grep` | Searches document contents, encrypted vaults included. |
-| `fjord encrypt` | Encrypts a file in place inside an encrypted vault, checks a decrypted vault back in, or (`--permanent`) makes a plaintext vault an encrypted one. |
-| `fjord decrypt` | Decrypts a file to stdout, decrypts a whole vault in place to edit it, or (`--permanent`) makes an encrypted vault plaintext. |
+| `fjord ls` | Lists documents and other files. |
+| `fjord grep` | Searches document contents, encrypted ones included. |
+| `fjord encrypt` | Encrypts a file in place inside an encrypted repository or vault, checks a decrypted one back in (`fjord encrypt .` for a version 2 repository), or (`--permanent`) encrypts a plaintext one for good. |
+| `fjord decrypt` | Decrypts a file to stdout, decrypts a whole repository (`fjord decrypt .`) or vault in place to edit it, or (`--permanent`) makes it plaintext. |
 | `fjord key` | Makes and shows an identity; replaces a version 2 repository's key; adds, lists and removes a version 1 vault's recipients. |
 | `fjord rekey` | Re-encrypts a whole vault to its current recipients. |
 | `fjord vault` | Creates and lists vaults, plaintext or encrypted. |
@@ -1059,8 +1059,8 @@ a Doc, or edit the file to promote one.
 ### Conformance
 
 Spec §10 asks a client to declare which levels it implements. This build
-declares **L0 through L3**: it reads and writes plaintext vaults, and reads
-and writes encrypted ones. The declaration is published in
+declares **L0 through L3**: it reads and writes plaintext repositories and
+vaults, and reads and writes encrypted ones. The declaration is published in
 `fjord verify --json` as `conformance`, and a repository of a format version
 newer than 2 is read-only whatever it says.
 
@@ -1132,7 +1132,9 @@ cannot reach.
   unparseable (`E402`) and is not rewritten: a key given twice, a YAML tag, and a whole number too large to be one
   (quote it to keep it as text). Numbers are read as the library reads them, which is slightly wider than YAML 1.2: `1_000` is the
   number 1000, as in YAML 1.1 and Obsidian, and is written back as `1000`.
-- **`fjord grep` in an encrypted vault decrypts everything** to search it.
+- **`fjord grep` in an encrypted repository or vault decrypts everything** to search it.
+- **A Fjord repository should be the root of its git repository.** In a folder of a larger one, `sync`, and `--commit` of a
+  version 2 conversion, take in changes outside the folder, and a version 2 `sync` cannot finish a merge there.
 - **Shredding temporary files is best-effort** on SSDs and copy-on-write
   filesystems.
 

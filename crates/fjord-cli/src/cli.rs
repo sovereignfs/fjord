@@ -69,10 +69,10 @@ pub enum Command {
     /// Decrypt a document, open $EDITOR, re-encrypt on change.
     Open(OpenArgs),
 
-    /// Encrypt a file, check a decrypted vault back in, or (--permanent) make a plaintext vault an encrypted one.
+    /// Encrypt a file, check a decrypted repository or vault back in, or (--permanent) encrypt a plaintext one for good.
     Encrypt(EncryptArgs),
 
-    /// Decrypt a file to stdout, check an encrypted vault out to edit, or (--permanent) make it plaintext for good.
+    /// Decrypt a file to stdout, check an encrypted repository or vault out to edit, or (--permanent) make it plaintext.
     Decrypt(DecryptArgs),
 
     /// Create a Fjord Doc with valid frontmatter.
@@ -188,8 +188,9 @@ pub struct OpenArgs {
 
 #[derive(Debug, Args)]
 pub struct EncryptArgs {
-    /// File to encrypt, or a vault to check back in after `fjord decrypt
-    /// <vault>`. A file must be inside an encrypted vault.
+    /// File to encrypt, inside an encrypted repository or vault; or what to
+    /// check back in after `fjord decrypt`: `.` for a version 2 repository, a
+    /// vault's directory in version 1.
     pub path: PathBuf,
 
     /// Keep the plaintext after encrypting.
@@ -235,14 +236,15 @@ pub struct EncryptArgs {
 
 #[derive(Debug, Args)]
 pub struct DecryptArgs {
-    /// Encrypted file to read, or a vault to decrypt in place (a checkout,
-    /// spec §6.6). Ended by `fjord encrypt <vault>`.
+    /// Encrypted file to read; or what to decrypt in place (a checkout, spec
+    /// §6.6): `.` for a version 2 repository, a vault's directory in version
+    /// 1. A checkout is ended by `fjord encrypt` with the same path.
     pub path: PathBuf,
 
     /// Write the plaintext here instead of to stdout.
     ///
-    /// Refused if it would land inside an encrypted vault: decrypted
-    /// content must never be written into one.
+    /// Refused if it would land inside an encrypted repository or vault:
+    /// decrypted content must never be written into one.
     #[arg(long, short, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
