@@ -146,18 +146,24 @@ impl Git {
             .collect())
     }
 
-    /// Every path git would show as new or changed, each untracked file by itself: what a `git add -A` would take.
+    /// Every path at or below this directory that git would show as new or changed, each untracked file by itself: what
+    /// a `git add -A` would take. Relative to this directory, which need not be git's top level.
     pub fn visible_paths(&self) -> Result<std::collections::BTreeSet<String>> {
+        // `status --porcelain` names paths from the top level, whatever directory it is run in.
+        let prefix = self.run_line(&["rev-parse", "--show-prefix"])?;
         let output = self.run(&[
             "status",
             "--porcelain",
             "-z",
             "--untracked-files=all",
             "--no-renames",
+            "--",
+            ".",
         ])?;
         Ok(output
             .split('\0')
             .filter_map(|entry| entry.get(3..))
+            .filter_map(|path| path.strip_prefix(prefix.as_str()))
             .map(String::from)
             .collect())
     }

@@ -517,3 +517,29 @@ fn no_payload_is_decrypted_to_a_name_git_keeps_for_itself() {
     person.seal(&root, "deep/.git", b"gitdir: elsewhere\n");
     refused(&person, &root, &["decrypt", "."], 2, "holds no documents");
 }
+
+/// git names paths from its own top level, which need not be the Fjord repository's.
+#[test]
+fn a_checkout_git_would_see_is_undone_below_a_larger_git_repository() {
+    let person = person();
+    let root = person.plaintext("outer/inner");
+    std::fs::remove_dir_all(root.join(".git")).expect("remove");
+    let outer = person.temp.path().join("outer");
+    git(&outer, &["init", "-q", "-b", "main"]);
+    person.ok(&root, &["encrypt", ".", "--permanent", "--yes"]);
+    person.seal(&root, "a.md", b"a\n");
+    write(&root, "a.md", b"committed in the clear once\n");
+    git(&outer, &["add", "-A"]);
+    git(&outer, &["add", "-f", "inner/a.md"]);
+    git(&outer, &["commit", "-q", "-m", "A mistake"]);
+    std::fs::remove_file(root.join("a.md")).expect("remove");
+
+    let output = person.run(&root, &["decrypt", "."]);
+    assert_eq!(code(&output), 2, "{}{}", out(&output), err(&output));
+    assert!(
+        err(&output).contains("git would not ignore"),
+        "{}",
+        err(&output)
+    );
+    assert!(!root.join("a.md").exists());
+}
