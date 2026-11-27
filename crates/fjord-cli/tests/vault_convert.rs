@@ -8,6 +8,8 @@
 //! What is held here: no plaintext of an encrypted vault is left on disk or committed, every payload opens to what it was
 //! made from, the vault keeps its id and the fields it has that we do not know, and the history says what it said.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -41,19 +43,7 @@ impl Repo {
             config,
             _temp: temp,
         };
-        let made = Command::new(env!("CARGO_BIN_EXE_fjord"))
-            .args(["--no-input", "init"])
-            .arg(&root)
-            .arg("--no-encrypt")
-            .env("FJORD_CONFIG_DIR", &repo.config)
-            .env("NO_COLOR", "1")
-            .env("GIT_AUTHOR_NAME", "Fjord Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Fjord Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .output()
-            .expect("init");
-        assert_eq!(code(&made), 0, "{}", text(&made));
+        common::v1::plaintext_drive(&root);
         let root = std::fs::canonicalize(&repo.root).expect("canonical");
         Repo { root, ..repo }
     }
@@ -304,18 +294,7 @@ fn a_site_is_never_encrypted() {
     let root = temp.path().join("site");
     let config = temp.path().join("config");
     std::fs::create_dir(&config).unwrap();
-    let made = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["--no-input", "init"])
-        .arg(&root)
-        .args(["--kind", "ssg", "--engine", "astro"])
-        .env("FJORD_CONFIG_DIR", &config)
-        .env("GIT_AUTHOR_NAME", "T")
-        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-        .env("GIT_COMMITTER_NAME", "T")
-        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-        .output()
-        .unwrap();
-    assert_eq!(code(&made), 0, "{}", text(&made));
+    common::v1::site(&root, fjord_core::scaffold::SiteEngine::Astro);
     let refused = Command::new(env!("CARGO_BIN_EXE_fjord"))
         .args(["--no-input", "-C"])
         .arg(&root)

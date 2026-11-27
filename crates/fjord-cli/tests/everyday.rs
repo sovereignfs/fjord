@@ -8,6 +8,8 @@
 //! exactly them: `fjord new` produces a Doc that `fjord verify` passes, and
 //! `grep` searches decrypted content in an encrypted vault.
 
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -73,16 +75,7 @@ fn repo() -> Repo {
     let config = temp.path().join("config");
     let repo = Repo { temp, root, config };
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &repo.root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0), "{}", err(&init));
+    common::v1::drive(&repo.root);
 
     let generated = Command::new(env!("CARGO_BIN_EXE_fjord"))
         .args(["key", "new", "--json"])
@@ -95,8 +88,7 @@ fn repo() -> Repo {
     let report: Value = serde_json::from_str(&out(&generated)).expect("json");
     let recipient = report["recipient"].as_str().expect("recipient").to_string();
 
-    let added = repo.run(&["key", "add", &recipient, "--vault", "Private"]);
-    assert_eq!(code(&added), 0, "{}", err(&added));
+    common::v1::add_recipient(&repo.root, "Private", &recipient);
 
     repo
 }

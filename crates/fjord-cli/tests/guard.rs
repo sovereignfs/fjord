@@ -13,6 +13,8 @@
 //! and pushed it. These tests are that scenario, and the commands that
 //! stage a whole vault share the hole.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -102,16 +104,7 @@ fn repo() -> Repo {
     let config = temp.path().join("config");
     let repo = Repo { temp, root, config };
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &repo.root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(code(&init), 0, "{}", err(&init));
+    common::v1::drive(&repo.root);
 
     let generated = Command::new(env!("CARGO_BIN_EXE_fjord"))
         .args(["key", "new", "--json"])
@@ -124,8 +117,7 @@ fn repo() -> Repo {
     let report: serde_json::Value = serde_json::from_slice(&generated.stdout).expect("json");
     let recipient = report["recipient"].as_str().expect("recipient").to_string();
 
-    let added = repo.fjord(&["key", "add", &recipient, "--vault", "Private"]);
-    assert_eq!(code(&added), 0, "{}", err(&added));
+    common::v1::add_recipient(&repo.root, "Private", &recipient);
     let created = repo.fjord(&["new", "Private/plan.md", "--no-edit"]);
     assert_eq!(code(&created), 0, "{}", err(&created));
 

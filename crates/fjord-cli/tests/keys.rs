@@ -11,6 +11,8 @@
 //! that quietly softened either would be a conformance failure that no
 //! amount of round-tripping would catch.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -66,16 +68,7 @@ fn repo() -> Repo {
     let root = temp.path().join("repo");
     let config = temp.path().join("config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("run fjord init");
-    assert_eq!(output.status.code(), Some(0), "init failed");
+    common::v1::drive(&root);
 
     Repo {
         _temp: temp,

@@ -15,6 +15,8 @@
 //! editor needs a terminal, while `#!/bin/sh` can stand in for one that
 //! saves, one that changes nothing, and one that hangs.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 // Used only by the `#[cfg(unix)]` tests below, which drive a hanging
@@ -116,16 +118,7 @@ fn repo_with_document(contents: &str) -> Repo {
         scratch,
     };
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &base.root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0), "{}", err(&init));
+    common::v1::drive(&base.root);
 
     let generated = Command::new(env!("CARGO_BIN_EXE_fjord"))
         .args(["key", "new", "--json"])
@@ -138,8 +131,7 @@ fn repo_with_document(contents: &str) -> Repo {
     let report: serde_json::Value = serde_json::from_str(&out(&generated)).expect("json");
     let recipient = report["recipient"].as_str().expect("recipient").to_string();
 
-    let added = base.run(&["key", "add", &recipient, "--vault", "Private"]);
-    assert_eq!(code(&added), 0, "{}", err(&added));
+    common::v1::add_recipient(&base.root, "Private", &recipient);
 
     let source = base.root.join("Private/notes.md");
     std::fs::write(&source, contents).expect("write");
@@ -628,16 +620,7 @@ fn an_id_named_document_is_edited_inside_its_container() {
         .find(|line| line.starts_with("age1"))
         .expect("a recipient")
         .to_string();
-    let added = repo.run(&[
-        "vault",
-        "add",
-        "Hidden",
-        "--encrypted",
-        "--id-naming",
-        "--recipient",
-        &recipient,
-    ]);
-    assert_eq!(code(&added), 0, "{}", err(&added));
+    common::v1::add_vault(&repo.root, "Hidden", true, true, &[&recipient]);
     let made = repo.run(&["new", "Hidden/plan", "--no-edit"]);
     assert_eq!(code(&made), 0, "{}", err(&made));
     let payload = std::fs::read_dir(repo.root.join("Hidden"))

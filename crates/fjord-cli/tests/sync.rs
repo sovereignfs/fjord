@@ -13,6 +13,8 @@
 //! under test is a three-way merge of ciphertext and there is no honest way
 //! to fake one.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -123,16 +125,7 @@ fn world() -> World {
     let report: serde_json::Value = serde_json::from_slice(&generated.stdout).expect("json");
     let recipient = report["recipient"].as_str().expect("recipient").to_string();
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &first.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0));
+    common::v1::drive(&first);
 
     let world = World {
         temp,
@@ -141,8 +134,7 @@ fn world() -> World {
         second,
     };
 
-    let added = world.first(&["key", "add", &recipient, "--vault", "Private"]);
-    assert_eq!(added.status.code(), Some(0));
+    common::v1::add_recipient(&world.first, "Private", &recipient);
 
     git_ok(
         remote.parent().expect("parent"),
@@ -580,16 +572,7 @@ fn the_first_sync_after_adding_a_remote_establishes_tracking() {
     let config = temp.path().join("config");
     let remote = temp.path().join("remote.git");
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0));
+    common::v1::drive(&root);
 
     git_ok(
         temp.path(),
@@ -639,16 +622,7 @@ fn a_repository_with_no_remote_is_not_an_error() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("repo");
     let config = temp.path().join("config");
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0));
+    common::v1::drive(&root);
 
     std::fs::write(root.join("Public/notes.md"), "# Notes\n").expect("write");
     let synced = fjord_in(&root, &config, &["sync"]);
@@ -734,16 +708,9 @@ fn a_resolution_that_fails_is_undone() {
         .find(|line| line.starts_with("age1"))
         .expect("a recipient")
         .to_string();
-    let added = world.first(&[
-        "vault",
-        "add",
-        "Secret",
-        "--encrypted",
-        "--recipient",
-        &recipient,
-        "--commit",
-    ]);
-    assert_eq!(code(&added), 0, "{}", err(&added));
+    common::v1::add_vault(&world.first, "Secret", true, false, &[&recipient]);
+    git_ok(&world.first, &["add", "-A"]);
+    git_ok(&world.first, &["commit", "-qm", "Add vault Secret"]);
     std::fs::write(world.first.join("Public/a.md"), "base\n").expect("write");
     world.write_document(&world.first, "Secret/z.md", "one\ntwo\nthree\nfour\n");
     assert_eq!(code(&world.first(&["sync"])), 0);
@@ -819,17 +786,9 @@ fn id_vault(world: &World) -> String {
         .find(|line| line.starts_with("age1"))
         .expect("a recipient")
         .to_string();
-    let added = world.first(&[
-        "vault",
-        "add",
-        "Hidden",
-        "--encrypted",
-        "--id-naming",
-        "--recipient",
-        &recipient,
-        "--commit",
-    ]);
-    assert_eq!(code(&added), 0, "{}", err(&added));
+    common::v1::add_vault(&world.first, "Hidden", true, true, &[&recipient]);
+    git_ok(&world.first, &["add", "-A"]);
+    git_ok(&world.first, &["commit", "-qm", "Add vault Hidden"]);
     let made = world.first(&["new", "Hidden/plan", "--no-edit"]);
     assert_eq!(code(&made), 0, "{}", err(&made));
     edit_in_checkout(world, &world.first, |text| {

@@ -9,6 +9,8 @@
 //! read anything older. `rekey` is what closes that gap, and it is the only
 //! reason `fjord key add` tells people the gap exists.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -92,16 +94,7 @@ fn repo() -> Repo {
         assert_eq!(generated.status.code(), Some(0), "{}", err(&generated));
     }
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0), "{}", err(&init));
+    common::v1::drive(&root);
 
     let repo = Repo {
         _temp: temp,

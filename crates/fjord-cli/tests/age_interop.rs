@@ -19,6 +19,8 @@
 //! failed, because a missing tool is not a defect in this code. CI installs
 //! it, so the skip never hides a regression there.
 
+mod common;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -81,8 +83,7 @@ fn fixture() -> Fixture {
     let root = temp.path().join("repo");
     let config = temp.path().join("config");
 
-    let init = fjord(&["init", &root.to_string_lossy()]);
-    assert_eq!(code_of(&init), 0, "init: {}", stderr_of(&init));
+    common::v1::drive(&root);
 
     // The identity lands outside the repository, which `key new` enforces.
     let identity = config.join("identity.txt");
@@ -102,16 +103,7 @@ fn fixture() -> Fixture {
     let recipient = report["recipient"].as_str().expect("recipient").to_string();
     assert!(identity.is_file(), "no identity was written");
 
-    let add = fjord(&[
-        "-C",
-        &root.to_string_lossy(),
-        "key",
-        "add",
-        &recipient,
-        "--vault",
-        "Private",
-    ]);
-    assert_eq!(code_of(&add), 0, "key add: {}", stderr_of(&add));
+    common::v1::add_recipient(&root, "Private", &recipient);
 
     Fixture {
         _temp: temp,
@@ -416,19 +408,9 @@ fn keys_from_age_keygen_are_interchangeable() {
     let recipient = String::from_utf8_lossy(&public.stdout).trim().to_string();
 
     let root = temp.path().join("repo");
-    let init = fjord(&["init", &root.to_string_lossy()]);
-    assert_eq!(code_of(&init), 0, "{}", stderr_of(&init));
+    common::v1::drive(&root);
 
-    let add = fjord(&[
-        "-C",
-        &root.to_string_lossy(),
-        "key",
-        "add",
-        &recipient,
-        "--vault",
-        "Private",
-    ]);
-    assert_eq!(code_of(&add), 0, "key add: {}", stderr_of(&add));
+    common::v1::add_recipient(&root, "Private", &recipient);
 
     let source = root.join("Private/notes.md");
     std::fs::write(&source, "interchangeable\n").expect("write");

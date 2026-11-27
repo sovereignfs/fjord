@@ -9,6 +9,8 @@
 //! had to run `fjord key add` separately; before `--json` the command
 //! ignored a global flag every other writing command honours.
 
+mod common;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -73,16 +75,7 @@ fn identity(repo: &Repo, name: &str) -> Identity {
 fn repo() -> Repo {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("repo");
-    let output = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+    common::v1::drive(&root);
     Repo { temp, root }
 }
 
@@ -682,12 +675,8 @@ fn commit_outside_a_git_repository_is_refused_before_anything_is_created() {
     // half-done job — so the request is refused up front.
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("repo");
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy(), "--no-git"])
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0), "{}", err(&init));
+    common::v1::drive(&root);
+    std::fs::remove_dir_all(root.join(".git")).expect("remove git");
     let manifest = std::fs::read_to_string(root.join("fjord.json")).expect("read");
 
     let refused = Command::new(env!("CARGO_BIN_EXE_fjord"))
