@@ -487,13 +487,21 @@ pub struct RecipientLine {
 }
 
 /// bech32's character set, which excludes `1`, `b`, `i` and `o`.
-#[cfg(feature = "crypto")]
 const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 /// Total length of an `age1…` X25519 recipient: `age1` plus 58 data
 /// characters.
-#[cfg(feature = "crypto")]
 const X25519_LENGTH: usize = 62;
+
+/// Whether `text` has the shape of an age X25519 recipient (`age1…`), exactly as written, with nothing around it. A shape, not a
+/// proof: only [`classify_recipient`], which needs `age`, checks the checksum. It is what a writer of `fjord.json` asks first,
+/// so that a secret key, or anything else, is never written where a public key goes.
+pub fn is_recipient_shaped(text: &str) -> bool {
+    text.len() == X25519_LENGTH
+        && text
+            .strip_prefix("age1")
+            .is_some_and(|data| data.bytes().all(|byte| BECH32.contains(&byte)))
+}
 
 /// Classify one line. `None` for a blank line or a comment, both of which
 /// §6.2 says MUST be ignored.
@@ -523,9 +531,8 @@ pub fn classify_recipient(line: &str) -> Option<RecipientKind> {
         return Some(RecipientKind::Passphrase);
     }
 
-    if let Some(data) = trimmed.strip_prefix("age1") {
-        let well_formed =
-            trimmed.len() == X25519_LENGTH && data.bytes().all(|byte| BECH32.contains(&byte));
+    if trimmed.starts_with("age1") {
+        let well_formed = is_recipient_shaped(trimmed);
         // Shape alone is not enough, and for a long time it was all this
         // checked. A bech32 string carries a checksum, so one mistyped
         // character leaves a key with exactly the right length and

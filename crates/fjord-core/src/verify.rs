@@ -356,7 +356,10 @@ fn check_repository(
 }
 
 /// The fields of a version 2 repository's `encryption` object. Spec §3.2.
-fn check_encryption(encryption: &serde_json::Map<String, serde_json::Value>, report: &mut Report) {
+pub(crate) fn check_encryption(
+    encryption: &serde_json::Map<String, serde_json::Value>,
+    report: &mut Report,
+) {
     for required in manifest::REPOSITORY_ENCRYPTION_REQUIRED {
         if !manifest::object_has(encryption, required) {
             report.push(
