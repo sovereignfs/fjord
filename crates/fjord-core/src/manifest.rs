@@ -51,6 +51,10 @@ pub mod field {
     pub const FILE_NAMING: &str = "fileNaming";
     pub const TOOL: &str = "tool";
     pub const RECIPIENTS: &str = "recipients";
+    /// The one recipient of an encrypted version 2 repository. Spec §3.2.
+    pub const RECIPIENT: &str = "recipient";
+    /// The directory a version 2 repository's content is in. Spec §3.3.
+    pub const CONTENT: &str = "content";
     pub const SUFFIX: &str = "suffix";
     pub const CONTAINER: &str = "container";
     pub const ARMOR: &str = "armor";
@@ -63,6 +67,20 @@ pub const REPOSITORY_REQUIRED: &[&str] = &[
     field::NAME,
     field::CREATED_AT,
     field::VAULTS,
+];
+
+/// Required fields of a version 2 `fjord.json`: no `vaults`, and `encryption` and `content` are optional. Spec §3.
+pub const REPOSITORY_V2_REQUIRED: &[&str] =
+    &[field::FJORD, field::ID, field::NAME, field::CREATED_AT];
+
+/// Required fields of a version 2 repository's `encryption` object. Spec §3.2.
+pub const REPOSITORY_ENCRYPTION_REQUIRED: &[&str] = &[
+    field::TOOL,
+    field::RECIPIENT,
+    field::SUFFIX,
+    field::CONTAINER,
+    field::ARMOR,
+    field::FILE_NAMING,
 ];
 
 /// Required fields of `fjord.vault.json`. Spec §4.
@@ -228,7 +246,16 @@ impl Manifest {
         }
     }
 
-    /// The `encryption` field of `fjord.vault.json`. Spec §4, §4.1.
+    /// The `content` field of a version 2 `fjord.json`. Spec §3.3.
+    pub fn content(&self) -> ContentField<'_> {
+        match self.raw.get(field::CONTENT) {
+            None => ContentField::Absent,
+            Some(Value::String(path)) => ContentField::Path(path),
+            Some(_) => ContentField::NotAString,
+        }
+    }
+
+    /// The `encryption` field: of a version 2 `fjord.json` (spec §3.2), or of a version 1 `fjord.vault.json` (Appendix A).
     pub fn encryption(&self) -> EncryptionField<'_> {
         match self.raw.get(field::ENCRYPTION) {
             None => EncryptionField::Absent,
@@ -399,10 +426,21 @@ pub struct VaultEntry {
     pub id: Option<String>,
 }
 
-/// The state of `fjord.vault.json`'s `encryption` field. Spec §4.
+/// The state of `fjord.json`'s `content` field. Spec §3.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentField<'a> {
+    /// No `content`: the content is the root.
+    Absent,
+    /// A path as written. Whether it names a usable directory is for [`crate::listing`] and `verify` to say.
+    Path(&'a str),
+    /// Present but not a string.
+    NotAString,
+}
+
+/// The state of an `encryption` field. Spec §3.2; in version 1, of a vault manifest (Appendix A).
 ///
-/// `null` and absent are distinct: `null` declares a plaintext vault, while
-/// absence is a missing required field.
+/// `null` and absent are distinct: `null` declares plaintext, while absence is read as `null` in a version 2
+/// `fjord.json` and is a missing required field in a version 1 vault manifest.
 #[derive(Debug, Clone)]
 pub enum EncryptionField<'a> {
     Absent,

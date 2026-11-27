@@ -65,11 +65,15 @@ pub mod vault;
 #[cfg(feature = "native")]
 pub mod verify;
 
-/// The format version this build implements.
+/// The format version this build **writes**, and so the only one it may write to.
 ///
-/// A repository declaring a higher version is read-only: see
-/// [`diagnostics::Code::UnsupportedVersion`] and spec §10.1.
+/// A repository declaring a higher version is read-only: spec §10.1, invariant 4. Writers stamp this version; it rises to 2
+/// when they write version 2 (ROADMAP P22, P24).
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The newest format version this build can **read** and check. A repository declaring more is
+/// [`diagnostics::Code::UnsupportedVersion`].
+pub const NEWEST_READABLE_VERSION: u32 = 2;
 
 /// The repository manifest, at the root. Spec §3.
 pub const REPOSITORY_MANIFEST: &str = "fjord.json";
@@ -98,7 +102,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_version_matches_the_spec() {
+    fn this_build_reads_the_version_of_the_spec_and_writes_the_one_before_it() {
+        // The spec is version 2; this build reads it and writes version 1 until the writers move (ROADMAP P22, P24).
+        assert_eq!(NEWEST_READABLE_VERSION, 2);
         assert_eq!(FORMAT_VERSION, 1);
     }
 

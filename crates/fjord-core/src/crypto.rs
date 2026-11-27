@@ -420,6 +420,42 @@ pub fn is_well_formed(bytes: &[u8]) -> bool {
     age::Decryptor::new(age::armor::ArmoredReader::new(bytes)).is_ok()
 }
 
+/// The most of a payload's header this reads: room for thousands of stanzas, and an end to a file that never closes one.
+const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+
+/// The types of the recipient stanzas in an age payload's header, in order, with the random "grease" stanzas that some
+/// implementations add left out; `None` when the header cannot be read. Spec §6.2.
+///
+/// Needs no identity. A stanza's type (`X25519`, `ssh-ed25519`, `scrypt`, a plugin's) says what kind of recipient the
+/// payload was written to, never **which**: only an identity can answer that. The `age` crate keeps the parsed header to
+/// itself, so its textual part is read here: a version line, then for each recipient a `-> type args` line and its
+/// base64 body, then the `---` line. A body line cannot begin with either, since base64 has no `-`.
+pub fn recipient_stanzas(bytes: &[u8]) -> Option<Vec<String>> {
+    if !is_well_formed(bytes) {
+        return None;
+    }
+    let reader = age::armor::ArmoredReader::new(bytes).take(MAX_HEADER_BYTES);
+    let mut lines = std::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut stanzas = Vec::new();
+    loop {
+        line.clear();
+        if std::io::BufRead::read_until(&mut lines, b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        if line.starts_with(b"---") {
+            return Some(stanzas);
+        }
+        if let Some(rest) = line.strip_prefix(b"-> ") {
+            let kind = rest.split(|byte| matches!(byte, b' ' | b'\n')).next()?;
+            let kind = String::from_utf8_lossy(kind).into_owned();
+            if !kind.ends_with("-grease") {
+                stanzas.push(kind);
+            }
+        }
+    }
+}
+
 /// A freshly generated identity, and the recipient derived from it.
 ///
 /// The secret is held in a [`Zeroizing`] string: it is written to a file
@@ -703,6 +739,43 @@ mod tests {
         assert!(!is_well_formed(b""));
         // A truncated header is not well-formed either.
         assert!(!is_well_formed(b"age-encryption.org/v1\n"));
+    }
+
+    #[test]
+    fn the_recipient_stanzas_are_counted_and_the_grease_left_out() {
+        let first = generate_identity().recipient;
+        let second = generate_identity().recipient;
+        let one = parse_recipients(&first).expect("recipients");
+        let two = parse_recipients(&format!("{first}\n{second}\n")).expect("recipients");
+        for armor in [false, true] {
+            let written = encrypt(b"x", &one, armor).expect("encrypt");
+            assert_eq!(
+                recipient_stanzas(&written),
+                Some(vec!["X25519".to_string()]),
+                "armor {armor}"
+            );
+            let written = encrypt(b"x", &two, armor).expect("encrypt");
+            assert_eq!(
+                recipient_stanzas(&written).map(|s| s.len()),
+                Some(2),
+                "armor {armor}"
+            );
+        }
+        // The header does carry a grease stanza, so leaving it out is what makes the counts above right.
+        let written = encrypt(b"x", &one, false).expect("encrypt");
+        assert!(
+            written.windows(7).any(|window| window == b"-grease"),
+            "age stopped writing grease; this test no longer shows the filter matters"
+        );
+    }
+
+    #[test]
+    fn a_passphrase_payload_says_it_is_one_and_garbage_has_no_stanzas() {
+        let sealed = seal_with_passphrase(b"x", "correct horse", 10).expect("seal");
+        assert_eq!(recipient_stanzas(&sealed), Some(vec!["scrypt".to_string()]));
+        for bytes in [&b""[..], b"not an age file", b"age-encryption.org/v1\n"] {
+            assert_eq!(recipient_stanzas(bytes), None);
+        }
     }
 
     #[test]
