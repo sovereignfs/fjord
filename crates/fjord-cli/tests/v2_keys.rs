@@ -65,7 +65,10 @@ fn replacing_the_key_encrypts_every_file_to_a_new_one_and_keeps_the_old() {
     let old_commit = git(&root, &["rev-parse", "HEAD"]);
     let before = commits(&root);
 
-    let said = person.ok(&root, &["key", "replace", "--yes"]);
+    // Said even with --yes and --quiet.
+    let output = person.run(&root, &["--quiet", "key", "replace", "--yes"]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let said = format!("{}{}", out(&output), err(&output));
     assert!(said.contains("revokes nothing"), "{said}");
     assert!(!said.contains("AGE-SECRET-KEY"), "{said}");
 
@@ -175,6 +178,17 @@ fn a_key_is_replaced_only_where_nothing_could_be_lost() {
     git(&root, &["config", "status.showUntrackedFiles", "no"]);
     person.seal(&root, "unseen.md", b"x\n");
     refused(&root, &[], 2, "unseen.md.age is not in git's history");
+
+    git(&root, &["config", "--unset", "status.showUntrackedFiles"]);
+    std::fs::remove_file(root.join("unseen.md.age")).expect("remove");
+    // The guard keeps git from seeing a file in the clear, so it is looked for.
+    write(&root, "stray.md", b"x\n");
+    refused(&root, &[], 1, "stray.md");
+    std::fs::remove_file(root.join("stray.md")).expect("remove");
+
+    let bare = person.encrypted("no-git");
+    std::fs::remove_dir_all(bare.join(".git")).expect("remove");
+    refused(&bare, &[], 2, "not a git repository");
 
     let plain = person.plaintext("drive");
     refused(&plain, &[], 2, "not encrypted");

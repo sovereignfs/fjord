@@ -386,6 +386,21 @@ fn a_key_that_opens_but_is_not_the_repositorys_merges_nothing() {
     assert_eq!(payloads(&world.second).len(), 2);
 }
 
+#[test]
+fn a_newer_version_on_the_remote_is_not_merged_into() {
+    let world = world();
+    let manifest = text(&world.first, "fjord.json").replace("\"fjord\": 2", "\"fjord\": 3");
+    write(&world.first, "fjord.json", manifest.as_bytes());
+    git(&world.first, &["commit", "-q", "-am", "A newer Fjord"]);
+    git(&world.first, &["push", "-q"]);
+    world.edit(&world.second, "ours\n");
+
+    let (code, said) = world.sync(&world.second);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("not a version 2 manifest"), "{said}");
+    undone(&world.second);
+}
+
 // --- A key replaced on one side --------------------------------------------------
 
 /// Replace the repository's key in `root`, as another client would: a new identity, every payload encrypted to it,

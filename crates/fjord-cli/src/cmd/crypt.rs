@@ -369,7 +369,10 @@ fn encrypt_in_repository(
         return Ok(usage("the repository is not encrypted"));
     }
     if root.join(relative).is_dir() {
-        return Ok(usage(format!("{relative} is a directory. Name a file")));
+        return Ok(usage(format!(
+            "{relative} is a directory. Name a file; the repository as a whole is `fjord -C {} encrypt .`",
+            root.display()
+        )));
     }
     match repository.classify(relative) {
         None => {
@@ -384,14 +387,6 @@ fn encrypt_in_repository(
         Some(_) => {}
     }
     let source = root.join(relative);
-    if std::fs::symlink_metadata(&source)
-        .with_context(|| format!("could not read {relative}"))?
-        .is_symlink()
-    {
-        return Ok(usage(format!(
-            "{relative} is a symbolic link, which is not encrypted"
-        )));
-    }
     if crate::cmd::checkout::find(root, "")?.is_some() {
         return Ok(usage(
             "the repository is checked out. `fjord encrypt .` checks it in, this file with the rest",
@@ -498,7 +493,9 @@ fn decrypt_in_repository(
     }
     if repository.root().join(relative).is_dir() {
         return Ok(usage(format!(
-            "{relative} is a directory. A version 2 repository is decrypted as a whole, `fjord decrypt .`, or a file at a time"
+            "{relative} is a directory. A version 2 repository is decrypted as a whole, `fjord -C {} decrypt .`, or a file \
+             at a time",
+            repository.root().display()
         )));
     }
     if !relative.ends_with(repository.layout().suffix()) || repository.classify(relative).is_none()

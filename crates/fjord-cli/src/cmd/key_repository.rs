@@ -286,10 +286,9 @@ fn confirm(old: &str, files: usize, yes: bool, global: &GlobalArgs) -> Result<bo
         "Against a key somebody else has, only a new repository helps.".to_string(),
     ];
     if yes {
-        if !global.quiet {
-            for line in &lines[1..] {
-                println!("  {line}");
-            }
+        // Told also when nobody is asked: replacing a key is where revocation would be inferred (spec §11.4).
+        for line in &lines[1..] {
+            eprintln!("  {line}");
         }
         return Ok(true);
     }

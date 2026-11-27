@@ -52,6 +52,11 @@ fn vault_of(root: &Path, name: &str) -> Result<std::result::Result<Vault, ExitCo
 /// usage error and never a hang.
 fn confirm(question: &[&str], yes: bool, global: &GlobalArgs) -> Result<bool> {
     if yes {
+        // What a conversion does to the history, and who can read what afterwards, has to be told (spec §6.5, §6.7),
+        // also when nobody is asked. On stderr, so that it never mixes into `--json`.
+        for line in question.iter().skip(1) {
+            eprintln!("  {line}");
+        }
         return Ok(true);
     }
     if global.no_input || !std::io::stdin().is_terminal() {

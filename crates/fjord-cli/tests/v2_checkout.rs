@@ -320,7 +320,13 @@ fn a_repository_is_encrypted_and_made_plaintext_again_byte_for_byte() {
         .filter(|(path, _)| !path.starts_with('.') && path != "fjord.json")
         .collect();
 
-    person.ok(&root, &["encrypt", ".", "--permanent", "--yes", "--commit"]);
+    // What history and the README.md keep readable is said even with --yes (spec §6.5, §6.7).
+    let output = person.run(&root, &["encrypt", ".", "--permanent", "--yes", "--commit"]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    let told = err(&output);
+    assert!(told.contains("history in the clear"), "{told}");
+    assert!(told.contains("README.md stays in the clear"), "{told}");
+    assert!(told.contains("code/.gitignore"), "{told}");
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
     let tracked = git(&root, &["ls-files"]);
     for line in tracked.lines() {
@@ -335,7 +341,13 @@ fn a_repository_is_encrypted_and_made_plaintext_again_byte_for_byte() {
     assert_eq!(person.open(&root, "deep/scan.bin.age"), [0, 1, 2, 255]);
     assert_eq!(code(&person.run(&root, &["verify", "--strict"])), 0);
 
-    person.ok(&root, &["decrypt", ".", "--permanent", "--yes", "--commit"]);
+    let output = person.run(&root, &["decrypt", ".", "--permanent", "--yes", "--commit"]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    assert!(
+        err(&output).contains("readable by anyone"),
+        "{}",
+        err(&output)
+    );
     assert_eq!(git(&root, &["status", "--porcelain"]), "");
     assert!(text(&root, "fjord.json").contains("\"encryption\": null"));
     assert!(!files(&root).iter().any(|path| path.ends_with(".age")));
@@ -496,4 +508,12 @@ fn encrypting_reads_an_identity_from_stdin_once() {
     let output = child.wait_with_output().expect("run");
     assert_eq!(code(&output), 0, "{}", err(&output));
     assert!(root.join("a.md.age").is_file() && !root.join("a.md").exists());
+}
+
+#[test]
+fn no_payload_is_decrypted_to_a_name_git_keeps_for_itself() {
+    let person = person();
+    let root = with_documents(&person);
+    person.seal(&root, "deep/.git", b"gitdir: elsewhere\n");
+    refused(&person, &root, &["decrypt", "."], 2, "holds no documents");
 }

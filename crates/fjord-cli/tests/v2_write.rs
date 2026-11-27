@@ -423,3 +423,70 @@ fn decrypted_bytes_never_go_into_an_encrypted_repository() {
     );
     assert_eq!(text(&drive, "plan.md"), "secret\n");
 }
+
+#[test]
+fn nothing_is_made_where_no_document_can_be() {
+    let person = person();
+    let root = person.encrypted("private");
+    let before = digest(&root);
+    for refused in [".fjord/notes", "work/.git/notes"] {
+        let output = person.run(&root, &["new", refused, "--no-edit"]);
+        assert_eq!(code(&output), 2, "{refused}: {}", err(&output));
+        assert_eq!(digest(&root), before, "{refused}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_encrypted_as_the_file_it_points_at() {
+    let person = person();
+    let root = person.encrypted("private");
+    std::os::unix::fs::symlink(person.identity(), root.join("link.md")).expect("link");
+    let output = person.run(&root, &["encrypt", "link.md"]);
+    assert_eq!(code(&output), 2, "{}", err(&output));
+    // The path given is followed, so what it points at is what is judged: here, a file outside the repository.
+    assert!(
+        err(&output).contains("outside the repository"),
+        "{}",
+        err(&output)
+    );
+    assert!(!root.join("link.md.age").exists() && person.identity().is_file());
+}
+
+#[test]
+fn a_repository_that_does_not_say_what_it_is_is_not_written() {
+    let person = person();
+    let root = person.plaintext("drive");
+    let manifest = text(&root, "fjord.json");
+    for (broken, said) in [
+        (
+            manifest.replace("\"fjord\": 2", "\"fjord\": \"2\""),
+            "does not say which format version",
+        ),
+        (
+            "<<<<<<< ours\n".to_string(),
+            "does not say which format version",
+        ),
+        (
+            manifest.replace("\"fjord\": 2,", "\"fjord\": 2,\n  \"encryption\": \"yes\","),
+            "E307",
+        ),
+    ] {
+        assert_ne!(broken, manifest);
+        write(&root, "fjord.json", broken.as_bytes());
+        for arguments in [
+            &["new", "notes", "--no-edit"][..],
+            &["sync"],
+            &["encrypt", "."],
+        ] {
+            let output = person.run(&root, arguments);
+            assert_eq!(code(&output), 2, "{arguments:?}: {}", err(&output));
+            assert!(
+                err(&output).contains(said),
+                "{arguments:?}: {}",
+                err(&output)
+            );
+        }
+        assert!(!root.join("notes.md").exists());
+    }
+}
