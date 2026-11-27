@@ -35,11 +35,15 @@
 
 use crate::cli::{ExitCode, GlobalArgs, OpenArgs};
 use crate::cmd::{
-    ensure_writable, find_root, load_identities, repo_relative, shred, usage, write_atomically,
-    Style,
+    find_root, load_identities, open_for_writing, repo_relative, shred, usage, write_atomically,
+    Sealer, Style, Writable,
 };
 use crate::git::Git;
 use anyhow::{Context, Result};
+use fjord_core::crypto::Identities;
+use fjord_core::listing::FileKind;
+use fjord_core::repository::Repository;
+use fjord_core::store::Layout;
 use fjord_core::vault::{self, Vault};
 use fjord_core::{crypto, store};
 use std::io::Write;
@@ -50,9 +54,10 @@ pub fn run(args: &OpenArgs, global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
 
     // Invariant 4: never write to a repository made by a newer Fjord.
-    if let Some(code) = ensure_writable(&root)? {
-        return Ok(code);
-    }
+    let writable = match open_for_writing(&root)? {
+        Ok(writable) => writable,
+        Err(code) => return Ok(code),
+    };
 
     // Spec §6.6 (6): no client commits while any checkout exists, `--commit` of one document included. The document is
     // another vault's, and the commit takes only it, but the rule is the repository's.
@@ -73,11 +78,26 @@ pub fn run(args: &OpenArgs, global: &GlobalArgs) -> Result<ExitCode> {
         }
     };
 
-    let relative = match target(&root, &args.path)? {
+    let suffixes = match &writable {
+        Writable::Repository(repository) if repository.is_encrypted() => {
+            vec![repository.layout().suffix().to_string()]
+        }
+        Writable::Repository(_) => Vec::new(),
+        Writable::Vaults => vault::discover(&root)
+            .context("could not read the repository's vaults")?
+            .iter()
+            .filter(|vault| vault.is_encrypted())
+            .map(Vault::suffix)
+            .collect(),
+    };
+    let relative = match target(&root, &args.path, &suffixes)? {
         Ok(relative) => relative,
         Err(message) => return Ok(usage(message)),
     };
 
+    if let Writable::Repository(repository) = &writable {
+        return open_in_repository(repository, &relative, &editor, args, global);
+    }
     let vault =
         vault::containing(&root, &relative).context("could not read the repository's vaults")?;
 
@@ -96,18 +116,19 @@ pub fn run(args: &OpenArgs, global: &GlobalArgs) -> Result<ExitCode> {
 /// `fjord open Private/notes.md` finds `Private/notes.md.age`, because the
 /// payload's name is an implementation detail the user should not have to
 /// type.
-fn target(root: &Path, input: &Path) -> Result<std::result::Result<String, String>> {
+fn target(
+    root: &Path,
+    input: &Path,
+    suffixes: &[String],
+) -> Result<std::result::Result<String, String>> {
     let direct = repo_relative(root, input)?;
     if direct.is_ok() {
         return Ok(direct);
     }
 
-    // Then the payload name, for each encrypted vault's suffix.
-    for vault in vault::discover(root).context("could not read the repository's vaults")? {
-        if !vault.is_encrypted() {
-            continue;
-        }
-        let candidate = PathBuf::from(format!("{}{}", input.to_string_lossy(), vault.suffix()));
+    // Then the payload name, for each suffix an encrypted file here may have.
+    for suffix in suffixes {
+        let candidate = PathBuf::from(format!("{}{suffix}", input.to_string_lossy()));
         if let Ok(relative) = repo_relative(root, &candidate)? {
             return Ok(Ok(relative));
         }
@@ -167,17 +188,96 @@ fn open_encrypted(
         )));
     }
 
+    let identities = load_identities(global)?;
+    let seal = |name: &str, edited: &[u8]| {
+        store::store(vault, name, edited, Some(&recipients))
+            .with_context(|| format!("could not re-encrypt {relative}"))
+    };
+    let document = Payload {
+        layout: Layout::of_vault(vault),
+        identities: &identities,
+        seal: &seal,
+    };
+    edit_payload(root, relative, &document, editor, args, global)
+}
+
+fn open_in_repository(
+    repository: &Repository,
+    relative: &str,
+    editor: &Editor,
+    args: &OpenArgs,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    let root = repository.root();
+    let kind = repository.classify(relative);
+    // Saving what an editor makes of ciphertext would destroy it.
+    if kind == Some(FileKind::MisplacedPayload) {
+        return Ok(usage(format!(
+            "{relative} is an encrypted file in a plaintext repository (E301). `fjord decrypt {relative}` reads it"
+        )));
+    }
+    // A plaintext repository's files, and the ones every repository keeps in the clear, need no ceremony.
+    if !repository.is_encrypted() || kind.is_none() {
+        return open_plaintext(root, relative, editor, args, global);
+    }
+    if crate::cmd::checkout::find(root, "")?.is_some() {
+        return Ok(usage(
+            "the repository is checked out, so its documents are already decrypted in place. Edit them there, then run \
+             `fjord encrypt .`",
+        ));
+    }
+    if kind != Some(FileKind::Payload) {
+        return Ok(usage(format!(
+            "{relative} is in the clear inside an encrypted repository. Encrypt it first with `fjord encrypt {relative}`"
+        )));
+    }
+    // Checked before anything is decrypted: a session that cannot be saved should not be started.
+    let identities = load_identities(global)?;
+    let sealer = match Sealer::of(repository, Some(&identities)) {
+        Ok(sealer) => sealer,
+        Err(code) => return Ok(code),
+    };
+    let seal = |name: &str, edited: &[u8]| sealer.seal(name, edited);
+    let document = Payload {
+        layout: repository.layout().clone(),
+        identities: &identities,
+        seal: &seal,
+    };
+    edit_payload(root, relative, &document, editor, args, global)
+}
+
+/// Encrypts a document under a name, as its vault or repository writes it.
+type Seal<'a> = &'a dyn Fn(&str, &[u8]) -> Result<Vec<u8>>;
+
+/// How an encrypted document is read and written back.
+struct Payload<'a> {
+    layout: Layout,
+    identities: &'a Identities,
+    seal: Seal<'a>,
+}
+
+/// One editing session on an encrypted document: decrypt it outside the repository, run the editor, and seal what changed.
+fn edit_payload(
+    root: &Path,
+    relative: &str,
+    document: &Payload<'_>,
+    editor: &Editor,
+    args: &OpenArgs,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    let suffix = document.layout.suffix().to_string();
     let lock = match Lock::acquire(root, relative)? {
         Ok(lock) => lock,
         Err(message) => return Ok(usage(message)),
     };
 
-    let identities = load_identities(global)?;
     let payload = root.join(relative);
     let ciphertext =
         std::fs::read(&payload).with_context(|| format!("could not read {relative}"))?;
-    // Through the vault's layout, so that a payload holding an archive (§6.4) is opened to the document inside it.
-    let loaded = store::load(vault, &ciphertext, Some(&identities))
+    // Through the layout, so that a payload holding an archive (§6.4) is opened to the document inside it.
+    let loaded = document
+        .layout
+        .load(&ciphertext, Some(document.identities))
         .with_context(|| format!("could not decrypt {relative}"))?;
     // The document's name: the archive's where there is one, since the file's is then its id (§7.2).
     let name = match &loaded.name {
@@ -248,8 +348,7 @@ fn open_encrypted(
         return Ok(ExitCode::Ok);
     }
 
-    let ciphertext = store::store(vault, &name, &edited, Some(&recipients))
-        .with_context(|| format!("could not re-encrypt {relative}"))?;
+    let ciphertext = (document.seal)(&name, &edited)?;
 
     // Write through a temporary file in the same directory, so an
     // interrupted write cannot leave a truncated payload where a readable

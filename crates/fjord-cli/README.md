@@ -118,8 +118,12 @@ Each command has its own section below. Every command takes the options listed u
 ### Version 2 repositories
 
 A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
-§2, §6). The commands are moving to it one by one. `verify`, `ls`, `grep` and `status` read one. Every command that writes
-still refuses it.
+§2, §6). The commands are moving to it one by one: `verify`, `ls`, `grep`, `status`, `new`, `open`, and `encrypt` and
+`decrypt` of one file work in it. The others still refuse to write it.
+
+Writing to an encrypted one needs your identity (`--identity`, or `~/.config/fjord/identity.txt`), holding the repository's
+recipient: what is written can then be read back, and is written to no other key. A commit Fjord makes there refuses while
+any file is in the clear, a `.gitignore` below the root among them.
 
 ### `fjord init [path]`
 
@@ -313,6 +317,10 @@ The three checkout flags are explained in [Working on a whole vault](#working-on
 Refused if the vault has no recipients: spec §6.2 requires a client to
 refuse rather than store plaintext.
 
+In a [version 2 repository](#version-2-repositories) the payload is written to the repository's one recipient, so your
+identity has to hold its key, and in a repository that names files by id the payload takes the document's id. The four files
+kept in the clear (`fjord.json`, `.gitignore`, `.gitattributes`, the root `README.md`) are not encrypted.
+
 ### `fjord decrypt <path>`
 
 Writes the plaintext of one file to **stdout**, so decrypted content never
@@ -371,6 +379,9 @@ as `Decrypt vault <name>`. A journal is encrypted by default (spec §3.1), and d
 
 `--recipient`, `--yes` and `--commit` mean something only with `--permanent`, and are refused without it; `--permanent` is refused for
 a single file.
+
+In a [version 2 repository](#version-2-repositories) a payload is read the same way. `--out` is refused anywhere inside an
+encrypted repository, this one or another.
 
 ### Working on a whole vault
 
@@ -481,6 +492,9 @@ recipients, since the edit could not be saved.
 Shredding is best-effort on SSDs and copy-on-write filesystems; the operating
 system may retain blocks regardless.
 
+In a [version 2 repository](#version-2-repositories) the repository is the one thing that is encrypted or not. An encrypted
+file left in a plaintext one is refused: an editor saving it would destroy it.
+
 ### `fjord new [path]`
 
 Creates a Fjord Doc with valid frontmatter — a fresh ULID, `created`, and a
@@ -515,6 +529,10 @@ and `new` says so. Anywhere else a path is required, and leaving it out exits `2
 Paths in `open`, `encrypt`, `decrypt` and `new` may be given relative to the
 working directory or to the repository root, whichever resolves — so `-C` and
 shell completion both work.
+
+In a [version 2 repository](#version-2-repositories): a Doc goes anywhere in an encrypted repository, and inside the content
+directory of a plaintext one. An encrypted repository is written with your identity, which has to hold its key. A name
+already taken in the folder is refused, also where files are named by id; an entry made without a path takes a number.
 
 ### `fjord ls [path]`
 

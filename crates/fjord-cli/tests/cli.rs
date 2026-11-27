@@ -183,9 +183,10 @@ fn a_vault_cannot_be_asked_for_in_a_version_2_repository() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no vaults"));
 }
 
-/// Spec §10.1 and invariant 4: this build reads version 2 and writes version 1, so every command that writes refuses a
-/// version 2 repository, and one newer still, and leaves it as it was. The copy keeps a vault, as a repository half moved
-/// would: without one, most of these commands would find nothing to write to and the check would not be tested.
+/// Spec §10.1 and invariant 4: every command that writes refuses a repository newer than this build reads, and a command
+/// that has not moved to version 2 refuses a version 2 one; each leaves it as it was. The copy keeps a vault, as a
+/// repository half moved would: without one, most of these commands would find nothing to write to and the check would
+/// not be tested.
 #[test]
 fn nothing_writes_to_a_repository_this_build_does_not_write() {
     let recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
@@ -223,22 +224,34 @@ fn nothing_writes_to_a_repository_this_build_does_not_write() {
         let into_drive = root.join("Notes/out.pdf").to_string_lossy().into_owned();
         let before = digest(root);
 
-        for arguments in [
-            &["verify", "--fix"][..],
-            &["new", "Notes/idea.md"],
-            &["sync"],
-            &["rekey", "Stray"],
-            &["vault", "add", "Extra"],
-            &["import", "elsewhere", "Stray"],
-            &["open", "Stray/scan.pdf.age"],
-            &["encrypt", "Stray/plain.md"],
-            &["encrypt", "Stray"],
-            &["decrypt", "Stray"],
-            &["decrypt", "Stray/scan.pdf.age", "--out", &into_vault],
-            &["decrypt", "Stray/scan.pdf.age", "--out", &into_drive],
-            &["key", "add", other, "--vault", "Stray"],
-            &["key", "remove", recipient, "--vault", "Stray"],
+        // Whether the command works in a version 2 repository.
+        const MOVED: bool = true;
+        const NOT_YET: bool = false;
+        for (arguments, moved) in [
+            (&["verify", "--fix"][..], NOT_YET),
+            (&["new", "Notes/idea.md"], MOVED),
+            (&["sync"], NOT_YET),
+            (&["rekey", "Stray"], NOT_YET),
+            (&["vault", "add", "Extra"], NOT_YET),
+            (&["import", "elsewhere", "Stray"], NOT_YET),
+            (&["open", "Stray/scan.pdf.age"], MOVED),
+            (&["encrypt", "Stray/plain.md"], MOVED),
+            (&["encrypt", "Stray"], MOVED),
+            (&["decrypt", "Stray"], MOVED),
+            (
+                &["decrypt", "Stray/scan.pdf.age", "--out", &into_vault],
+                MOVED,
+            ),
+            (
+                &["decrypt", "Stray/scan.pdf.age", "--out", &into_drive],
+                MOVED,
+            ),
+            (&["key", "add", other, "--vault", "Stray"], NOT_YET),
+            (&["key", "remove", recipient, "--vault", "Stray"], NOT_YET),
         ] {
+            if moved && version == 2 {
+                continue;
+            }
             let output = Command::new(env!("CARGO_BIN_EXE_fjord"))
                 .arg("-C")
                 .arg(root)

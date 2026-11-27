@@ -30,7 +30,7 @@ use crate::cli::{ExitCode, GlobalArgs};
 use anyhow::{Context, Result};
 use fjord_core::crypto;
 use fjord_core::repository::Repository;
-use fjord_core::store::Layout;
+use fjord_core::store::{Layout, Writer};
 use owo_colors::OwoColorize;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -166,6 +166,99 @@ pub fn open_repository(root: &Path) -> Result<Option<Repository>> {
     Repository::open(root).context("could not read the repository")
 }
 
+/// The repository a command that writes either version was run in.
+#[derive(Debug)]
+pub enum Writable {
+    /// Version 1, or a directory with no `fjord.json`: worked on vault by vault.
+    Vaults,
+    /// Version 2: one repository.
+    Repository(Box<Repository>),
+}
+
+/// What a command that writes **both** versions may work on, or the refusal. A command that has not moved to version 2
+/// asks [`ensure_writable`] instead.
+///
+/// Invariant 4: a version newer than 2 is never written. Nor is a repository whose `fjord.json` does not say what it is:
+/// writing it as version 1 would be a guess.
+pub fn open_for_writing(root: &Path) -> Result<std::result::Result<Writable, ExitCode>> {
+    let path = root.join(fjord_core::REPOSITORY_MANIFEST);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Ok(Writable::Vaults))
+        }
+        Err(error) => {
+            return Err(
+                anyhow::Error::new(error).context(format!("could not read {}", path.display()))
+            )
+        }
+    };
+    let version = fjord_core::manifest::Manifest::parse(&bytes)
+        .ok()
+        .and_then(|manifest| manifest.version());
+    let newest = i64::from(fjord_core::NEWEST_READABLE_VERSION);
+    Ok(match version {
+        Some(version) if version > newest => Err(refuse_version(Some(version))),
+        Some(version) if version == newest => match Repository::open(root) {
+            Ok(Some(repository)) => Ok(Writable::Repository(Box::new(repository))),
+            Ok(None) => Err(usage("fjord.json changed while it was being read. Run this again")),
+            Err(error @ fjord_core::repository::Error::EncryptionUnreadable) => Err(usage(error)),
+            Err(error) => return Err(error).context("could not read the repository"),
+        },
+        Some(_) => Ok(Writable::Vaults),
+        None => Err(usage(
+            "fjord.json does not say which format version this repository is, so nothing is written to it. \
+             `fjord verify` says what is wrong with it",
+        )),
+    })
+}
+
+/// How a version 2 repository's files are written: as they are, or sealed to its one recipient (spec §6.2).
+#[derive(Debug)]
+pub enum Sealer {
+    Clear,
+    Age(Box<Writer>),
+}
+
+impl Sealer {
+    /// For `repository`, or the refusal. An encrypted one needs one of `identities` to hold its recipient, so that what is
+    /// written can be read back.
+    pub fn of(
+        repository: &Repository,
+        identities: Option<&crypto::Identities>,
+    ) -> std::result::Result<Self, ExitCode> {
+        if !repository.is_encrypted() {
+            return Ok(Sealer::Clear);
+        }
+        let Some(identities) = identities else {
+            return Err(usage(
+                "an identity is needed to write to an encrypted repository",
+            ));
+        };
+        match Writer::new(repository.manifest(), identities) {
+            Ok(writer) => Ok(Sealer::Age(Box::new(writer))),
+            Err(error) => Err(usage(error)),
+        }
+    }
+
+    /// The bytes that go on disk for a document named `name`, which a tar container carries.
+    pub fn seal(&self, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Sealer::Clear => Ok(plaintext.to_vec()),
+            Sealer::Age(writer) => writer
+                .seal(name, plaintext)
+                .with_context(|| format!("could not encrypt {name}")),
+        }
+    }
+}
+
+fn refuse_version(version: Option<i64>) -> ExitCode {
+    usage(format!(
+        "{} Reading it is fine; writing to it is not, because it may hold things this build would silently destroy.",
+        capitalised(&read_only_reason(version))
+    ))
+}
+
 /// Refuse to write to a repository made by a newer Fjord.
 ///
 /// Invariant 4 and spec §10.1: a client encountering a `fjord` version
@@ -185,11 +278,7 @@ pub fn ensure_writable(root: &Path) -> Result<Option<ExitCode>> {
 
     match manifest.version() {
         Some(version) if version > i64::from(fjord_core::FORMAT_VERSION) => {
-            Ok(Some(usage(format!(
-                "{} Reading it is fine; writing to it is not, because it may hold things this build \
-                 would silently destroy.",
-                capitalised(&read_only_reason(Some(version)))
-            ))))
+            Ok(Some(refuse_version(Some(version))))
         }
         _ => Ok(None),
     }
@@ -368,22 +457,27 @@ pub fn repo_relative(root: &Path, input: &Path) -> Result<std::result::Result<St
     let canonical_root = std::fs::canonicalize(root)
         .with_context(|| format!("could not resolve {}", root.display()))?;
 
+    // A file of the same name beside the working directory, outside the repository, must not hide the repository's.
+    let mut outside = false;
     for candidate in [input.to_path_buf(), canonical_root.join(input)] {
         let absolute = match std::fs::canonicalize(&candidate) {
             Ok(absolute) => absolute,
             Err(_) => continue,
         };
-        return match absolute.strip_prefix(&canonical_root) {
-            Ok(relative) => Ok(Ok(relative.to_string_lossy().replace('\\', "/"))),
-            Err(_) => Ok(Err(format!(
-                "{} is outside the repository at {}",
-                input.display(),
-                canonical_root.display()
-            ))),
-        };
+        match absolute.strip_prefix(&canonical_root) {
+            Ok(relative) => return Ok(Ok(relative.to_string_lossy().replace('\\', "/"))),
+            Err(_) => outside = true,
+        }
     }
 
-    Ok(Err(format!("{} does not exist", input.display())))
+    Ok(Err(match outside {
+        true => format!(
+            "{} is outside the repository at {}",
+            input.display(),
+            canonical_root.display()
+        ),
+        false => format!("{} does not exist", input.display()),
+    }))
 }
 
 /// Report a problem with how the command was invoked, and the exit code

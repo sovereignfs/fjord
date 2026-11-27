@@ -581,7 +581,7 @@ fn a_newer_repository_is_never_written_to() {
     let repo = repo_with_document("original\n");
     let manifest = repo.root.join("fjord.json");
     let contents = std::fs::read_to_string(&manifest).expect("read");
-    std::fs::write(&manifest, contents.replace("\"fjord\": 1", "\"fjord\": 2")).expect("write");
+    std::fs::write(&manifest, contents.replace("\"fjord\": 1", "\"fjord\": 3")).expect("write");
 
     let editor = editor_script(&repo, "append", "printf 'edited\\n' >> \"$1\"");
     let before = std::fs::read(repo.payload()).expect("read");
@@ -593,7 +593,7 @@ fn a_newer_repository_is_never_written_to() {
         &editor.to_string_lossy(),
     ]);
     assert_eq!(code(&output), 2);
-    assert!(err(&output).contains("version 2"), "{}", err(&output));
+    assert!(err(&output).contains("version 3"), "{}", err(&output));
     assert_eq!(std::fs::read(repo.payload()).expect("read"), before);
     assert!(repo.scratch_files().is_empty());
 }

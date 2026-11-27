@@ -838,7 +838,7 @@ fn stem(payload: &str, suffix: &str) -> String {
 }
 
 /// The id a document declares, if it is Markdown with a valid one.
-fn document_id(path: &str, bytes: &[u8]) -> Option<String> {
+pub(crate) fn document_id(path: &str, bytes: &[u8]) -> Option<String> {
     if !path.ends_with(".md") {
         return None;
     }

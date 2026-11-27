@@ -114,6 +114,31 @@ impl Person {
         self.repository(name, v2::NewKind::Drive(v2::Encryption::Plaintext))
     }
 
+    /// An encrypted repository whose files are named by their ids, each in a tar container (spec §7.2).
+    pub fn encrypted_by_id(&self, name: &str) -> PathBuf {
+        let root = self.encrypted(name);
+        let manifest = text(&root, "fjord.json")
+            .replace("\"fileNaming\": \"plain\"", "\"fileNaming\": \"id\"")
+            .replace("\"container\": \"none\"", "\"container\": \"tar\"");
+        assert!(
+            manifest.contains("\"id\"") && manifest.contains("\"tar\""),
+            "{manifest}"
+        );
+        write(&root, "fjord.json", manifest.as_bytes());
+        commit_all(&root, "Name files by id");
+        root
+    }
+
+    /// Write an executable stand-in for an editor, running `body` with the document's path as `$1`.
+    #[cfg(unix)]
+    pub fn editor(&self, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.temp.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.to_string_lossy().into_owned()
+    }
+
     /// Write `plaintext` as the payload at `path.age`, as the repository lays files down.
     pub fn seal(&self, root: &Path, path: &str, plaintext: &[u8]) {
         let manifest = Manifest::parse(&read(root, "fjord.json")).expect("fjord.json");
@@ -191,6 +216,39 @@ pub fn commits(root: &Path) -> usize {
         .trim()
         .parse()
         .expect("a count")
+}
+
+/// Every file of the repository but git's, with its bytes: what a refused command must leave as it was.
+pub fn digest(root: &Path) -> Vec<(String, Vec<u8>)> {
+    files(root)
+        .into_iter()
+        .map(|path| {
+            let bytes = read(root, &path);
+            (path, bytes)
+        })
+        .collect()
+}
+
+/// Every file of the repository but git's, from the root, sorted.
+pub fn files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path.strip_prefix(root).expect("below the root");
+                found.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 pub fn code(output: &Output) -> i32 {

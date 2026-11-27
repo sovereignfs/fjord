@@ -26,6 +26,7 @@
 use crate::cli::ExitCode;
 use anyhow::{Context, Result};
 use fjord_core::diagnostics::Code;
+use fjord_core::manifest::Manifest;
 use fjord_core::vault;
 use fjord_core::verify::{self, Options};
 use std::path::Path;
@@ -74,6 +75,9 @@ pub fn inspect(root: &Path, vault: &str) -> Result<Findings> {
 /// go on. Read-only: nothing is moved, encrypted or deleted, because which
 /// of those the user wants is theirs to say.
 pub fn ensure_nothing_in_the_clear(root: &Path) -> Result<Option<ExitCode>> {
+    if is_version_2(root) {
+        return repository_is_safe(root);
+    }
     let checked_out = crate::cmd::checkout::all(root)?;
     let mut unguarded = Vec::new();
     let mut in_the_clear = Vec::new();
@@ -152,6 +156,78 @@ pub fn ensure_nothing_in_the_clear(root: &Path) -> Result<Option<ExitCode>> {
         );
     }
 
+    Ok(Some(ExitCode::Problems))
+}
+
+fn is_version_2(root: &Path) -> bool {
+    std::fs::read(root.join(fjord_core::REPOSITORY_MANIFEST))
+        .ok()
+        .and_then(|bytes| Manifest::parse(&bytes).ok())
+        .and_then(|manifest| manifest.version())
+        == Some(i64::from(fjord_core::NEWEST_READABLE_VERSION))
+}
+
+/// The same question of a version 2 repository, which is encrypted as a whole or not at all: nothing is checked out,
+/// and where it is encrypted nothing is in the clear, a `.gitignore` below the root included (it is read after the
+/// guard and can let a file back in), and the guard is there. An `encryption` that does not say whether the
+/// repository is encrypted refuses too.
+fn repository_is_safe(root: &Path) -> Result<Option<ExitCode>> {
+    let checked_out = crate::cmd::checkout::all(root)?;
+    let report =
+        verify::verify(root, &Options::default()).context("could not check the repository")?;
+    let mut in_the_clear = Vec::new();
+    let mut unguarded = false;
+    let mut unreadable = false;
+    for diagnostic in &report.diagnostics {
+        match diagnostic.code {
+            Code::PlaintextGuardMissing => unguarded = true,
+            Code::EncryptionUnreadable => unreadable = true,
+            Code::PlaintextInEncryptedVault => in_the_clear.extend(diagnostic.path.clone()),
+            _ => {}
+        }
+    }
+    if checked_out.is_empty() && in_the_clear.is_empty() && !unguarded && !unreadable {
+        return Ok(None);
+    }
+
+    eprintln!("error: refusing to commit, because the repository is not safe to commit.");
+    if !checked_out.is_empty() {
+        eprintln!();
+        eprintln!(
+            "  The repository is checked out: its documents are decrypted in place (spec §6.6)."
+        );
+        eprintln!(
+            "  Check it back in with `fjord encrypt .`, or throw the decrypted copies away with `fjord encrypt . \
+             --discard`. Nothing was committed."
+        );
+    } else if !in_the_clear.is_empty() {
+        eprintln!();
+        eprintln!(
+            "  {} in the clear inside an encrypted repository (E201):",
+            count(in_the_clear.len(), "file is", "files are")
+        );
+        for path in in_the_clear.iter().take(NAMED) {
+            eprintln!("    {path}");
+        }
+        if in_the_clear.len() > NAMED {
+            eprintln!("    … and {} more", in_the_clear.len() - NAMED);
+        }
+        eprintln!();
+        eprintln!(
+            "  Encrypt each with `fjord encrypt <path>`, or move it out of the repository. Nothing was committed."
+        );
+    }
+    if unguarded {
+        eprintln!();
+        eprintln!(
+            "  The root .gitignore is not the plaintext guard (E208), so a decrypted file would be committed rather than \
+             skipped. Restore it, with `git checkout -- .gitignore`."
+        );
+    }
+    if unreadable {
+        eprintln!();
+        eprintln!("  fjord.json does not say whether the repository is encrypted (E307).");
+    }
     Ok(Some(ExitCode::Problems))
 }
 

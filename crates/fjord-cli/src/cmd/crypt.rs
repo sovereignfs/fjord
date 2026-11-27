@@ -16,11 +16,15 @@
 
 use crate::cli::{DecryptArgs, EncryptArgs, ExitCode, GlobalArgs};
 use crate::cmd::{
-    ensure_writable, find_root, load_identities, repo_relative, resolve_destination, usage, Style,
+    find_root, load_identities, open_for_writing, open_repository, read_only_reason, repo_relative,
+    resolve_destination, usage, Sealer, Style, Writable,
 };
 use anyhow::{Context, Result};
+use fjord_core::listing::FileKind;
+use fjord_core::manifest::{EncryptionField, Manifest};
+use fjord_core::repository::Repository;
 use fjord_core::vault::{self, Vault};
-use fjord_core::{crypto, store};
+use fjord_core::{crypto, scalar, store};
 use std::io::Write;
 use std::path::Path;
 
@@ -30,6 +34,14 @@ pub fn encrypt(args: &EncryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
         Ok(relative) => relative,
         Err(message) => return Ok(usage(message)),
     };
+
+    match open_for_writing(&root)? {
+        Ok(Writable::Vaults) => {}
+        Ok(Writable::Repository(repository)) => {
+            return encrypt_in_repository(&repository, &relative, args, global)
+        }
+        Err(code) => return Ok(code),
+    }
 
     // A vault's own directory means a checkout (spec §6.6), not one file.
     if let Some(vault) = crate::cmd::checkout::vault_named(&root, &relative)? {
@@ -57,10 +69,6 @@ pub fn encrypt(args: &EncryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
             ));
         }
         return crate::cmd::checkout::encrypt(&root, &vault, args, global);
-    }
-    // One file is written to the repository, so it has to be one this build writes. Spec §10.1.
-    if let Some(code) = ensure_writable(&root)? {
-        return Ok(code);
     }
     if args.permanent || !args.recipient.is_empty() || args.commit {
         return Ok(usage(
@@ -212,6 +220,10 @@ pub fn decrypt(args: &DecryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
         Err(message) => return Ok(usage(message)),
     };
 
+    if let Some(repository) = open_repository(&root)? {
+        return decrypt_in_repository(&repository, &relative, args, global);
+    }
+
     // A vault's own directory means a checkout (spec §6.6), not one file.
     if let Some(vault) = crate::cmd::checkout::vault_named(&root, &relative)? {
         if args.out.is_some() {
@@ -260,14 +272,8 @@ pub fn decrypt(args: &DecryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
     // Invariant 1: there is no `--out` that writes plaintext into an
     // encrypted vault.
     if let Some(out) = &args.out {
-        if let Some(problem) = destination_inside_encrypted_vault(&root, out)? {
+        if let Some(problem) = plaintext_may_not_go_to(out)? {
             return Ok(usage(problem));
-        }
-        // Writing into the repository is writing to it. Spec §10.1. (Reading one is always allowed.)
-        if is_inside_repository(&root, out)? {
-            if let Some(code) = ensure_writable(&root)? {
-                return Ok(code);
-            }
         }
     }
 
@@ -278,9 +284,14 @@ pub fn decrypt(args: &DecryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
         .with_context(|| format!("could not decrypt {relative}"))?
         .plaintext;
 
-    match &args.out {
+    deliver(&plaintext, args.out.as_deref(), global)
+}
+
+/// Write decrypted bytes where they were asked for.
+fn deliver(plaintext: &[u8], out: Option<&Path>, global: &GlobalArgs) -> Result<ExitCode> {
+    match out {
         Some(out) => {
-            std::fs::write(out, &plaintext[..])
+            std::fs::write(out, plaintext)
                 .with_context(|| format!("could not write {}", out.display()))?;
             if !global.quiet {
                 let style = Style::detect();
@@ -293,13 +304,182 @@ pub fn decrypt(args: &DecryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
             let stdout = std::io::stdout();
             let mut stdout = stdout.lock();
             stdout
-                .write_all(&plaintext[..])
+                .write_all(plaintext)
                 .context("could not write the plaintext to stdout")?;
             stdout.flush().context("could not flush stdout")?;
         }
     }
-
     Ok(ExitCode::Ok)
+}
+
+// --- One file of a version 2 repository --------------------------------------
+
+fn encrypt_in_repository(
+    repository: &Repository,
+    relative: &str,
+    args: &EncryptArgs,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    let root = repository.root();
+    if relative.is_empty() {
+        return Ok(usage(
+            "encrypting the repository as a whole is not something this build does in version 2 yet",
+        ));
+    }
+    if args.permanent
+        || !args.recipient.is_empty()
+        || args.commit
+        || args.dry_run
+        || args.yes
+        || args.discard
+    {
+        return Ok(usage(
+            "--permanent, --recipient, --commit, --dry-run, --yes and --discard apply to the repository: `fjord encrypt .`",
+        ));
+    }
+    if !repository.is_encrypted() {
+        return Ok(usage("the repository is not encrypted"));
+    }
+    if root.join(relative).is_dir() {
+        return Ok(usage(format!("{relative} is a directory. Name a file")));
+    }
+    match repository.classify(relative) {
+        None => {
+            return Ok(usage(format!(
+                "{relative} is not encrypted: it is one of the files the repository keeps in the clear (spec §6.5), or no \
+                 part of it"
+            )))
+        }
+        Some(FileKind::Payload) => {
+            return Ok(usage(format!("{relative} is already an encrypted payload")))
+        }
+        Some(_) => {}
+    }
+    let source = root.join(relative);
+    if std::fs::symlink_metadata(&source)
+        .with_context(|| format!("could not read {relative}"))?
+        .is_symlink()
+    {
+        return Ok(usage(format!(
+            "{relative} is a symbolic link, which is not encrypted"
+        )));
+    }
+    if crate::cmd::checkout::find(root, "")?.is_some() {
+        return Ok(usage(
+            "the repository is checked out. `fjord encrypt .` checks it in, this file with the rest",
+        ));
+    }
+
+    let identities = load_identities(global)?;
+    let sealer = match Sealer::of(repository, Some(&identities)) {
+        Ok(sealer) => sealer,
+        Err(code) => return Ok(code),
+    };
+    let plaintext = zeroize::Zeroizing::new(
+        std::fs::read(&source).with_context(|| format!("could not read {relative}"))?,
+    );
+    let layout = repository.layout();
+    let (directory, leaf) = match relative.rsplit_once('/') {
+        Some((directory, leaf)) => (format!("{directory}/"), leaf),
+        None => (String::new(), relative),
+    };
+    // Where files are named by their ids (§7.2), a Doc's own, and a new one for any other file.
+    let id =
+        crate::cmd::checkout::document_id(relative, &plaintext).unwrap_or_else(scalar::new_ulid);
+    let payload = format!("{directory}{}", layout.on_disk_name(leaf, Some(&id))?);
+    let destination = root.join(&payload);
+    if destination.exists() {
+        return Ok(usage(format!(
+            "{payload} already exists. Encrypting over it would make the existing payload unrecoverable"
+        )));
+    }
+    let stored = sealer.seal(leaf, &plaintext)?;
+    std::fs::write(&destination, &stored).with_context(|| format!("could not write {payload}"))?;
+
+    // Read it back before removing the only plaintext copy. An encrypted repository is written only with an identity
+    // that holds its recipient, so the round trip can always be made.
+    let recovered = std::fs::read(&destination)
+        .with_context(|| format!("could not re-read {payload}"))
+        .and_then(|written| Ok(layout.load(&written, Some(&identities))?));
+    if !matches!(&recovered, Ok(loaded) if loaded.plaintext[..] == plaintext[..]) {
+        let _ = std::fs::remove_file(&destination);
+        anyhow::bail!(
+            "the payload written for {relative} did not decrypt to the original bytes; the plaintext has been left untouched"
+        );
+    }
+    if !args.keep {
+        std::fs::remove_file(&source)
+            .with_context(|| format!("could not remove the plaintext {relative}"))?;
+    }
+
+    if !global.quiet {
+        let style = Style::detect();
+        println!("  {} {payload}", style.good("encrypted"));
+        if args.keep {
+            println!();
+            println!(
+                "  {}",
+                style.warning(&format!(
+                    "{relative} is still in the clear inside an encrypted repository (E201)."
+                ))
+            );
+        } else {
+            println!("  {} {relative}", style.dim("removed"));
+        }
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn decrypt_in_repository(
+    repository: &Repository,
+    relative: &str,
+    args: &DecryptArgs,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    if relative.is_empty() {
+        return Ok(usage(
+            "decrypting the repository as a whole is not something this build does in version 2 yet",
+        ));
+    }
+    if args.permanent || args.yes || args.commit {
+        return Ok(usage(
+            "--permanent, --yes and --commit apply to the repository: `fjord decrypt . --permanent`",
+        ));
+    }
+    if repository.root().join(relative).is_dir() {
+        return Ok(usage(format!(
+            "{relative} is a directory. A version 2 repository is decrypted as a whole, `fjord decrypt .`, or a file at a time"
+        )));
+    }
+    if !relative.ends_with(repository.layout().suffix()) || repository.classify(relative).is_none()
+    {
+        return Ok(usage(format!(
+            "{relative} is not an encrypted payload (it does not end in {})",
+            repository.layout().suffix()
+        )));
+    }
+    if let Some(out) = &args.out {
+        if let Some(problem) = plaintext_may_not_go_to(out)? {
+            return Ok(usage(problem));
+        }
+    }
+
+    let identities = load_identities(global)?;
+    let ciphertext = std::fs::read(repository.root().join(relative))
+        .with_context(|| format!("could not read {relative}"))?;
+    let plaintext = match repository.is_encrypted() {
+        true => {
+            repository
+                .layout()
+                .load(&ciphertext, Some(&identities))
+                .with_context(|| format!("could not decrypt {relative}"))?
+                .plaintext
+        }
+        // A payload left in a plaintext repository (E301): age alone says what it holds.
+        false => crypto::decrypt(&ciphertext, &identities)
+            .with_context(|| format!("could not decrypt {relative}"))?,
+    };
+    deliver(&plaintext, args.out.as_deref(), global)
 }
 
 /// The encrypted vault containing `relative`, or the usage error saying why
@@ -320,39 +500,59 @@ fn encrypted_vault(root: &Path, relative: &str) -> Result<std::result::Result<Va
     Ok(Ok(vault))
 }
 
-/// Whether writing to `out` writes inside the repository, links followed.
-fn is_inside_repository(root: &Path, out: &Path) -> Result<bool> {
-    let canonical_root = std::fs::canonicalize(root)
-        .with_context(|| format!("could not resolve {}", root.display()))?;
-    Ok(resolve_destination(out).starts_with(canonical_root))
-}
-
-/// Why writing plaintext to `out` would be wrong, if it would be.
-fn destination_inside_encrypted_vault(root: &Path, out: &Path) -> Result<Option<String>> {
-    // Resolved through symlinked ancestors: comparing an unresolved path
-    // against a canonical root would let a destination inside the vault
-    // look as though it were outside the repository.
-    let absolute = resolve_destination(out);
-    let canonical_root = std::fs::canonicalize(root)
-        .with_context(|| format!("could not resolve {}", root.display()))?;
-    let inside = match absolute.strip_prefix(&canonical_root) {
-        Ok(inside) => inside,
-        // Outside the repository entirely, which is the recommended place
-        // for decrypted content.
-        Err(_) => return Ok(None),
-    };
-
-    let relative = inside.to_string_lossy().replace('\\', "/");
-    let vault = vault::containing(&canonical_root, &relative)
-        .context("could not read the repository's vaults")?;
-    match vault {
-        Some(vault) if vault.is_encrypted() => Ok(Some(format!(
-            "{} is inside the encrypted {} vault. Decrypted content must never be \
-             written into one (spec §6.5) — write it outside the repository, or let it \
-             go to stdout",
-            out.display(),
-            vault.directory
-        ))),
-        _ => Ok(None),
+/// Why writing plaintext to `out` would be wrong, if it would be. It may not land in an encrypted repository, this one
+/// or another, in an encrypted version 1 vault (invariant 1), or in a repository this build does not write (§10.1).
+fn plaintext_may_not_go_to(out: &Path) -> Result<Option<String>> {
+    // Resolved through symlinked ancestors: comparing an unresolved path against a canonical root would let a
+    // destination inside a repository look as though it were outside it.
+    let destination = resolve_destination(out);
+    for root in destination.ancestors().skip(1) {
+        let Ok(bytes) = std::fs::read(root.join(fjord_core::REPOSITORY_MANIFEST)) else {
+            continue;
+        };
+        let Ok(manifest) = Manifest::parse(&bytes) else {
+            continue;
+        };
+        let newest = i64::from(fjord_core::NEWEST_READABLE_VERSION);
+        match manifest.version() {
+            Some(version) if version > newest => {
+                return Ok(Some(format!(
+                    "{} is inside a repository that is not written: {}",
+                    out.display(),
+                    read_only_reason(Some(version))
+                )))
+            }
+            Some(version) if version == newest => {
+                if !matches!(
+                    manifest.encryption(),
+                    EncryptionField::Absent | EncryptionField::Null
+                ) {
+                    return Ok(Some(format!(
+                        "{} is inside the encrypted repository at {}. Decrypted content must never be written into one \
+                         (spec §6.5) — write it outside the repository, or let it go to stdout",
+                        out.display(),
+                        root.display()
+                    )));
+                }
+            }
+            _ => {
+                let Ok(inside) = destination.strip_prefix(root) else {
+                    continue;
+                };
+                let relative = inside.to_string_lossy().replace('\\', "/");
+                let vault = vault::containing(root, &relative)
+                    .context("could not read the repository's vaults")?;
+                if let Some(vault) = vault.filter(Vault::is_encrypted) {
+                    return Ok(Some(format!(
+                        "{} is inside the encrypted {} vault. Decrypted content must never be \
+                         written into one (spec §6.5) — write it outside the repository, or let it \
+                         go to stdout",
+                        out.display(),
+                        vault.directory
+                    )));
+                }
+            }
+        }
     }
+    Ok(None)
 }
