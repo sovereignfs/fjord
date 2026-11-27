@@ -30,7 +30,7 @@ several tables into legs.
 
 | Component | What | State | Plan |
 | --- | --- | --- | --- |
-| The format | The repository format, CC0 | ✅ Draft 2 (the tools write version 1 until RFC 0005's work is done) | [`docs/specs/Fjord.spec.md`](docs/specs/Fjord.spec.md) |
+| The format | The repository format, CC0 | ✅ Draft 2 (the CLI works in it; `init` and the web write version 1 until RFC 0005's work is done) | [`docs/specs/Fjord.spec.md`](docs/specs/Fjord.spec.md) |
 | `fjord-core`, `fjord-cli` | The format as a library, and the CLI | ✅ M0 to M7 done, 0.5.0 released | [Milestones](#fjord-core-and-fjord-cli) |
 | `fjord-wasm` | `fjord-core`'s pure subset for WebAssembly | ✅ Built into the web client | [Web prerequisites](docs/epics/web-prerequisites.md) |
 | Fjord Web | The hosted web client | ✅ Phases 1 and 2 built · ✅ phase 3, repository kinds, built (3d.2 an outline) · phase 4 an outline | [`clients/web/ROADMAP.md`](clients/web/ROADMAP.md) |

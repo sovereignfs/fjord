@@ -12,8 +12,10 @@ clients and integrations built on it, so that a change to the format and the
 code that implements it is one commit.
 
 The specification is at **version 2**, where a repository is encrypted as a whole
-to one key, or not at all. The tools still write version 1 (repositories of
-vaults), which the specification keeps in an appendix; `fjord verify` checks both.
+to one key, or not at all. Version 1 (repositories of vaults) is kept in the
+specification's appendix, and `fjord verify` checks both. The command-line tool
+now works in version 2 repositories, but `fjord init` and the web client still
+make version 1, and `fjord migrate` is not built yet.
 The move is planned in [workstream 0004](docs/workstreams/0004-one-repository-one-key.md).
 
 ## What is here

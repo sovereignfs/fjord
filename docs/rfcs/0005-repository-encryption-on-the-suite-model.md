@@ -130,7 +130,7 @@ they are the engine's files outside `content`, which is plaintext anyway.
 **Mixed repositories are gone.** A drive that today has a `Public` and a `Private` vault becomes two repositories (§8).
 
 **Unchanged:** §5 paths, §8 Docs and frontmatter, §8.3 identifiers, §9 `.gitattributes` and the merge-on-plaintext rule, §6.1 (age,
-unmodified), §6.3 suffix, §6.4 containers, §6.6 checkouts (now of the repository: `fjord decrypt` with no path), §6.7 conversion
+unmodified), §6.3 suffix, §6.4 containers, §6.6 checkouts (now of the repository: `fjord decrypt .`), §6.7 conversion
 (now of the repository; a site refuses).
 
 **One recipient.** A writer MUST encrypt to exactly `encryption.recipient`. A reader MUST be able to decrypt with that identity.
@@ -204,7 +204,7 @@ A recipients list was how a second person read an encrypted vault. With one reci
 - `fjord init` takes `--kind`, `--encrypt` / `--no-encrypt` (journal defaults to encrypted, drive to plain, ssg refuses), and an
   identity (`--identity <file>`, or makes one and writes it outside the repository, with the warning it prints today).
 - **Removed:** `fjord vault …`, `rekey <vault>`, `key add|list|remove` (no recipients list), `export/import <vault>`.
-  **Changed:** `encrypt`/`decrypt` act on the repository (`fjord decrypt` begins the checkout; `--permanent` converts, RFC 0003's
+  **Changed:** `encrypt`/`decrypt` act on the repository (`fjord decrypt .` begins the checkout; `--permanent` converts, RFC 0003's
   rules per repository); `key new|show|replace` for the one identity; `export <dir>` / `import <dir>` of the repository.
 - **New:** `fjord migrate` (§8).
 - The identity still arrives as a file path or on stdin, never in `argv` (invariant 2).
@@ -312,8 +312,8 @@ SDK KDF. Settled since: a reader accepts a payload with several age stanzas and 
 | --- | --- |
 | P21 | §2's format and the spec's version 2 text (§1–§12, version 1 in Appendix A); `verify` reads version 2 beside version 1 (`E113`, `E307`, `E308`, `W607`). Not yet: the writers, the retirement of vault codes, the v1-repository diagnostic, the rebuilt fixtures and the schema's vault parts, which P24 takes (P21 would otherwise have broken every writer, which still writes version 1) |
 | P22 | §2 and §6's planning and writing in `fjord-core`: new, adopted and converted version 2 repositories, their templates, and a writer to the one recipient. Not yet: the checkout and sync (P27), the commands (P27, P24), the module (P26) |
-
 | P23 | §8's migration plan and re-encryption in `fjord-core`, pure; spec A.8 amended: an empty vault counts for nothing, and only an encrypted vault with files outside it is split. Not yet: `fjord migrate` (P25), the web (5b.3) |
+| P27 | §6's commands, but `init`, `export` and `import`: the CLI reads, writes, checks out, converts and syncs a version 2 repository, and shows and replaces its key. §6 amended: the repository is named `.`. Not yet: `init` making version 2 and `export`/`import` (P24), `migrate` (P25) |
 
 Where this differs from the design above: a version 2 payload with several stanzas is a warning; the version 1 codes are not retired
 while version 1 is checked; `--json` keeps `vaults`, empty for version 2, and adds `repository`.

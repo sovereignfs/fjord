@@ -97,7 +97,7 @@ before anyone's repository can be version 2, and is cheapest to prove on the CLI
 **Technical notes:**
 
 - The spec changed in P21 with the code that reads it (`docs/rfcs/README.md`); P22 and P23 correct it where the code shows it wrong.
-- P22 built the version 2 planners and writer beside version 1's, unused so far. P27 ports each command to version 2 (with the checkout and sync);
+- P22 built the version 2 planners and writer beside version 1's. P27 ported each command but `init` to version 2 (with the checkout and sync);
   then P24 makes `init` write version 2 and removes version 1's writing.
 - P21 added version 2 beside version 1 so that nothing broke: the writers still write version 1 (`FORMAT_VERSION`), and version 2 fixtures are in
   `tests/fixtures/v2/`. P24 carries the flip: rebuild `conforming/`, move version 1's fixtures to `v1/`, and decide whether the vault codes are
@@ -217,3 +217,4 @@ exception or a fix before any release says it.
 | 0.3 | 2026-11-27 | P21 done, additively (version 2 read beside version 1; the flip of fixtures, codes and schema moved to P24). Tasks are committed straight to `develop`, at the owner's request |
 | 0.4 | 2026-11-27 | P22 done: the version 2 planners and writer. The checkout and sync's merge, which are the command-line tool's, split into P27, before P24 |
 | 0.5 | 2026-11-27 | P23 done: the migration plan. The spec's A.8 now says an empty vault counts for nothing |
+| 0.6 | 2026-11-27 | P27 done: the CLI works in version 2 repositories, `init` aside. It also fixes two defects released in 0.5.0 (`sync` over an unfinished merge; id-named vaults), which are worth a release of their own or a note in the next |

@@ -385,7 +385,9 @@ A client that offers a checkout:
    correct, and MUST refuse if the repository already holds a file in the clear
    other than those §6.5 names, or is already checked out.
 3. MUST decrypt every document before writing any, so that a failure leaves
-   nothing behind.
+   nothing behind. It MAY leave unwritten a document whose plaintext would
+   change what Git ignores (a `.gitignore` or `.gitattributes` below the root);
+   it MUST then say so, and leave that payload as it is.
 4. MUST record the checkout durably, in client-local state that is outside
    version control, *before* writing the first plaintext file. A client that
    finds a file in the clear in an encrypted repository with no such record has

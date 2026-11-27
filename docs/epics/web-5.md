@@ -176,7 +176,7 @@ elsewhere first.
 
 ### P27 CLI: work in a version 2 repository
 
-**Status:** 📋 Planned
+**Status:** ✅ Done
 
 **Design:** RFC 0005 §6; spec §6.6, §6.7, §9.1. Split from P22 and P24 on 2026-11-27: the checkout and sync's merge are the command-line tool's
 code. It comes **before P24**, so that no state has `init` making repositories that commands cannot work in.
@@ -195,6 +195,40 @@ once it is ported; the others keep refusing. The README is the command reference
 destroyed on a changed payload); `sync` resolves divergent edits to one encrypted Doc, and keeps both sides when it cannot; the cross-validation
 with the reference `age` binary passes both ways with the one recipient; the identity still arrives as a path or on stdin (invariant 2).
 
+- **Done as:**
+  - **`fjord_core::repository`** walks a version 2 repository's content. `ls`, `grep` and `status` read it.
+  - **One gate** for a command that writes both versions (`open_for_writing`): version 2 is written, a newer one and a
+    `fjord.json` that does not say its version are not. `rekey`, `vault`, `key add | list | remove`, `export`, `import` and
+    `verify --fix` still refuse version 2 and say it has no vaults. A commit refuses while any file is in the clear, a nested
+    `.gitignore` among them, or the guard is gone.
+  - **The repository is named `.`** (`fjord decrypt .`, `fjord encrypt .`): a bare `fjord decrypt` must not start a checkout,
+    which §6.6 rule 1 wants asked for. `path` stays required.
+  - **The checkout is written once,** over a vault or the repository. In both, a payload that would decrypt to a `.gitignore` or
+    `.gitattributes` stays encrypted, a checkout git would see any file of is undone, and check-in refuses a link.
+  - **`--permanent`** encrypts to one key an identity of yours holds, and is refused over staged changes, files git ignores,
+    links, `.age` files, a nested git repository and a site; `--commit` needs a clean tree either way. What §6.5 and §6.7 require
+    to be said is said with `--yes` too.
+  - **`sync`** seals merged documents to the merged `fjord.json`'s recipient. It undoes the merge when one side changed the
+    encryption or the format version, a file kept in the clear does not merge (theirs is kept in `.fjord/local/conflicts/`, since
+    a copy beside it would be plaintext), or a file would be committed in the clear.
+  - **A key replaced on one side:** `sync` encrypts what the other side added or changed meanwhile to the new key, and refuses
+    without the new identity.
+  - **`key replace`** adds the new key at the top of the identity file, saved before any file is rewritten, keeps the old ones,
+    restores the repository if it cannot finish, and uses the same key when run again. It needs everything committed.
+  - **`new`** refuses a name its folder already has, also where files are named by id (two could not both be checked out); a
+    made-up name takes a number. In a site whose content is Jekyll's `_posts`, a post goes straight into it and a draft needs a
+    path.
+  - **`FORMAT_VERSION` stays 1** (the module writes 1); the CLI computes `readOnly` itself.
+  - **Fixed on the way,** released in 0.5.0 and in the CLI's changelog: `sync` committing over a merge left unfinished, which
+    dropped one side of a conflict from the tree; `open` and `sync` in vaults that name files by id.
+  - **Tests:** `fjord-cli`'s `tests/v2_*.rs`, with the `age` cross-checks both ways (`v2_age`, now run by CI's cross-validation
+    job). Refusals and safeguards were switched off one at a time; each was caught but three that nothing could tell apart: the
+    site refusal and the refusal to convert a checked-out repository, both made again further on, and the read-back of a payload
+    `key replace` re-encrypts, which only a faulty writer would fail.
+- **Not here:** `init` making version 2, and `export` and `import` of a repository (**P24**); `fjord migrate` (**P25**); the
+  module (**P26**).
+
+
 ### P24 CLI: one repository, one key
 
 **Status:** 📋 Planned
@@ -205,6 +239,10 @@ with the reference `age` binary passes both ways with the one recipient; the ide
 `tests/fixtures/v1/`; decide whether `verify` keeps checking a version 1 repository or reports only that it should be migrated (a new diagnostic),
 and if it stops, retire the version 1 codes (`E106`, `E108`, `E111`, `E202`, `E204`, `E207`, `E306`, `W601`, `W602`) into the explained gaps; take
 the vault parts out of the `verify --json` schema, as a breaking change of the CLI.
+
+**Carried from P27:** the commands already work in a version 2 repository. What is left of version 1 in the CLI is `init`, the
+commands that only know vaults, the version 1 halves of `crypt`, `checkout`, `convert`, `sync`, `new`, `open` and the guard, and
+`cmd::check`'s own `readOnly`, which goes once `FORMAT_VERSION` is 2.
 
 **Carried from P22:** the rebuilt `tests/fixtures/conforming/` is exactly `scaffold::v2::plan_new`'s plaintext drive (`welcome.md` at the root,
 the version 1 root `.gitignore` template), since `init`'s test holds its output to that fixture. Once nothing uses them, remove `vault.rs`, the version 1 planners of `scaffold` and `adopt` and the vault forms of `store`
