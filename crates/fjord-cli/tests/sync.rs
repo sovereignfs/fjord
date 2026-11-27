@@ -679,3 +679,109 @@ fn a_newer_repository_is_never_synced() {
     assert_eq!(code(&synced), 2);
     assert!(err(&synced).contains("version 2"), "{}", err(&synced));
 }
+
+// --- A merge is never half done (invariant 5) ------------------------------
+
+fn head(root: &Path) -> String {
+    out(&git(root, &["rev-parse", "HEAD"])).trim().to_string()
+}
+
+fn merging(root: &Path) -> bool {
+    root.join(".git/MERGE_HEAD").exists()
+}
+
+/// A merge somebody left unfinished: a commit made now would record this side of the conflict and drop the other.
+#[test]
+fn a_merge_left_in_progress_is_never_committed() {
+    let world = world();
+    world.write_document(&world.first, "Private/notes.md", "# Notes\n\nbase\n");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+    world.write_document(&world.first, "Private/notes.md", "# Notes\n\nfirst\n");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    world.write_document(&world.second, "Private/notes.md", "# Notes\n\nsecond\n");
+    git_ok(&world.second, &["add", "-A"]);
+    git_ok(&world.second, &["commit", "-m", "Edit by hand"]);
+    git_ok(&world.second, &["fetch", "--quiet"]);
+    assert!(!git(&world.second, &["merge", "origin/main"])
+        .status
+        .success());
+    let before = head(&world.second);
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 2, "{}{}", out(&synced), err(&synced));
+    assert!(
+        err(&synced).contains("git merge --abort"),
+        "{}",
+        err(&synced)
+    );
+    assert!(merging(&world.second), "the merge was ended");
+    assert_eq!(head(&world.second), before, "something was committed");
+    let unmerged = out(&git(
+        &world.second,
+        &["diff", "--name-only", "--diff-filter=U"],
+    ));
+    assert_eq!(unmerged.trim(), "Private/notes.md.age");
+}
+
+/// A resolution that fails part of the way is taken back whole, so no later sync can commit what it left.
+#[test]
+fn a_resolution_that_fails_is_undone() {
+    let world = world();
+    let recipient = std::fs::read_to_string(world.first.join("Private/recipients.txt"))
+        .expect("recipients")
+        .lines()
+        .find(|line| line.starts_with("age1"))
+        .expect("a recipient")
+        .to_string();
+    let added = world.first(&[
+        "vault",
+        "add",
+        "Secret",
+        "--encrypted",
+        "--recipient",
+        &recipient,
+        "--commit",
+    ]);
+    assert_eq!(code(&added), 0, "{}", err(&added));
+    std::fs::write(world.first.join("Public/a.md"), "base\n").expect("write");
+    world.write_document(&world.first, "Secret/z.md", "one\ntwo\nthree\nfour\n");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+
+    // Theirs leaves recipients that nothing can be encrypted to.
+    std::fs::write(world.first.join("Public/a.md"), "theirs\n").expect("write");
+    world.write_document(&world.first, "Secret/z.md", "ONE\ntwo\nthree\nfour\n");
+    let recipients = world.first.join("Secret/recipients.txt");
+    let mut text = std::fs::read_to_string(&recipients).expect("read");
+    text.push_str("not-a-key\n");
+    std::fs::write(&recipients, text).expect("write");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+
+    // Ours conflicts in both: the first is kept both ways, then the second cannot be written.
+    std::fs::write(world.second.join("Public/a.md"), "ours\n").expect("write");
+    world.write_document(&world.second, "Secret/z.md", "one\ntwo\nthree\nFOUR\n");
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 3, "{}{}", out(&synced), err(&synced));
+    assert!(err(&synced).contains("undone"), "{}", err(&synced));
+    assert!(!merging(&world.second), "the merge was left in progress");
+    assert_eq!(out(&git(&world.second, &["status", "--porcelain"])), "");
+    assert_eq!(
+        std::fs::read_to_string(world.second.join("Public/a.md")).expect("read"),
+        "ours\n"
+    );
+    assert_eq!(
+        world.read_document(&world.second, "Secret/z.md"),
+        "one\ntwo\nthree\nFOUR\n"
+    );
+    // Nothing was pushed.
+    assert_eq!(
+        out(&git(
+            &world.second,
+            &["rev-list", "--count", "origin/main..HEAD"]
+        ))
+        .trim(),
+        "1"
+    );
+}

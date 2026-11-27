@@ -307,6 +307,13 @@ impl Git {
             .context("could not commit the merge")
     }
 
+    /// Undo the merge in progress, putting the working tree and the index back as they were before it.
+    pub fn merge_abort(&self) -> Result<()> {
+        self.run(&["merge", "--abort"])
+            .map(drop)
+            .context("could not undo the merge")
+    }
+
     /// `git push`.
     pub fn push(&self) -> Result<()> {
         self.run(&["push"]).map(drop).context("could not push")

@@ -589,6 +589,11 @@ Local changes are committed first — that is what "sync" means — and the
 first sync after `git remote add` pushes and sets up branch tracking, so you
 never need `git push -u` by hand.
 
+**A merge is never left half done.** If a conflict cannot be resolved at all, `sync` undoes the whole merge: your files are
+as you committed them, theirs are on the remote, and nothing is pushed. And while a merge is unfinished in the repository
+(an interrupted `sync`, or one started with `git`), `sync` refuses and commits nothing: a commit then would keep one side of
+a conflict and drop the other. Finish it, or `git merge --abort`, and run `sync` again.
+
 | Flag | Effect |
 | --- | --- |
 | `--no-push` | Commit and pull, but do not push. |

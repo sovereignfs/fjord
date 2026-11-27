@@ -34,6 +34,12 @@ tagging it.
 
 ### Fixed
 
+- **`fjord sync` no longer commits over a merge left unfinished.** After a sync that failed while resolving a conflict, the
+  next one committed this machine's version of the conflicted file, dropped the other from the repository's files, and pushed;
+  the dropped version stayed only in git's history. `sync` now refuses while a merge is unfinished, and a sync that cannot
+  resolve a conflict undoes the whole merge. Affects 0.5.0 and earlier: if a sync has failed on you, find the merge it
+  finished (`git log --merges`, usually named "Sync local changes"); the version it dropped is in the second parent,
+  `git show <commit>^2:<file>`.
 - **`fjord encrypt <file>`, `fjord decrypt <file> --out` into the repository and `fjord key add|remove` refuse a repository of a
   format version this build does not write**, as the other commands do (spec §10.1). They did not check, and with a vault left in
   such a repository they wrote to it.

@@ -52,6 +52,16 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
         );
     }
 
+    // A merge left unfinished, by a sync that was interrupted or by hand. A commit made now would record whatever is on
+    // disk for a conflicted file, which is one side of it, and drop the other. Invariant 5.
+    if git.merge_in_progress() || !git.unmerged_paths()?.is_empty() {
+        return Ok(crate::cmd::usage(
+            "a merge is unfinished here, so a commit now could keep one side of a conflict and drop the other. Finish it \
+             (`git status` shows what is left), or undo it with `git merge --abort`, then run `fjord sync` again. Nothing \
+             was changed",
+        ));
+    }
+
     // Before anything is staged: `sync` commits the whole working tree, and
     // a vault with plaintext in it, or without the guard that keeps plaintext
     // out of a commit, is not something to commit blind. Spec §6.5.
@@ -112,8 +122,19 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
             MergeOutcome::Conflicted(paths) => {
                 let identities = crate::cmd::load_identities(global).ok();
                 for path in &paths {
-                    let outcome = resolve(&root, &git, path, identities.as_ref())
-                        .with_context(|| format!("could not resolve {path}"))?;
+                    let outcome = match resolve(&root, &git, path, identities.as_ref()) {
+                        Ok(outcome) => outcome,
+                        // Never left half done: the next sync would commit what this one left.
+                        Err(error) => {
+                            git.merge_abort().with_context(|| {
+                                format!("could not resolve {path} ({error:#}), nor undo the merge")
+                            })?;
+                            return Err(error.context(format!(
+                                "could not resolve {path}. The merge was undone: your files are as you committed them, \
+                                 theirs are on the remote, and nothing was pushed"
+                            )));
+                        }
+                    };
                     match &outcome {
                         Outcome::BothKept { .. } => conflicts.push((path.clone(), outcome)),
                         _ => resolved.push((path.clone(), outcome)),
