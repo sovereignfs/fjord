@@ -82,9 +82,9 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
         println!(
             "  {} {} is checked out: {} decrypted in place. `fjord encrypt {}` checks it back in.",
             style.warning("!"),
-            record.vault,
+            record.label(),
             plural(record.entries.len(), "document", "documents"),
-            record.vault
+            record.argument()
         );
     }
 
@@ -229,7 +229,7 @@ fn render_json(
         "counts": { "errors": report.errors(), "warnings": report.warnings() },
         "vaults": vaults,
         "repository": repository,
-        "checkedOut": checked_out.iter().map(|record| record.vault.clone()).collect::<Vec<_>>(),
+        "checkedOut": checked_out.iter().map(|record| record.argument()).collect::<Vec<_>>(),
         "git": git,
     });
     serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_string())

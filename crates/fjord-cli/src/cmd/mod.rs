@@ -9,6 +9,7 @@
 //! report for a human or for CI.
 
 pub mod adopt;
+pub mod area;
 pub mod bulk;
 pub mod checkout;
 pub mod convert;

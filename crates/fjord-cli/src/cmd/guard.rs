@@ -24,6 +24,7 @@
 //! that could drift from it.
 
 use crate::cli::ExitCode;
+use crate::cmd::area::Area;
 use anyhow::{Context, Result};
 use fjord_core::diagnostics::Code;
 use fjord_core::manifest::Manifest;
@@ -43,15 +44,25 @@ pub struct Findings {
     pub unguarded: bool,
 }
 
-/// Ask `verify` about one vault.
-pub fn inspect(root: &Path, vault: &str) -> Result<Findings> {
-    let report = verify::verify(
+/// Ask `verify` about what a checkout would be of: one vault, or a version 2 repository.
+pub fn inspect(root: &Path, area: &Area) -> Result<Findings> {
+    match area {
+        Area::Vault(vault) => inspect_vault(root, &vault.directory),
+        Area::Repository(_) => findings(root, &Options::default()),
+    }
+}
+
+fn inspect_vault(root: &Path, vault: &str) -> Result<Findings> {
+    findings(
         root,
         &Options {
             vault: Some(vault.to_string()),
         },
     )
-    .with_context(|| format!("could not check the {vault} vault"))?;
+}
+
+fn findings(root: &Path, options: &Options) -> Result<Findings> {
+    let report = verify::verify(root, options).context("could not check the repository")?;
 
     let mut findings = Findings::default();
     for diagnostic in &report.diagnostics {
@@ -86,7 +97,7 @@ pub fn ensure_nothing_in_the_clear(root: &Path) -> Result<Option<ExitCode>> {
         if !vault.is_encrypted() {
             continue;
         }
-        let findings = inspect(root, &vault.directory)?;
+        let findings = inspect_vault(root, &vault.directory)?;
         if findings.unguarded {
             unguarded.push(vault.directory.clone());
         }

@@ -146,6 +146,58 @@ impl Git {
             .collect())
     }
 
+    /// Every path git would show as new or changed, each untracked file by itself: what a `git add -A` would take.
+    pub fn visible_paths(&self) -> Result<std::collections::BTreeSet<String>> {
+        let output = self.run(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])?;
+        Ok(output
+            .split('\0')
+            .filter_map(|entry| entry.get(3..))
+            .map(String::from)
+            .collect())
+    }
+
+    /// Whether anything is staged for the next commit.
+    pub fn has_staged(&self) -> Result<bool> {
+        Ok(!self
+            .run(&["diff", "--cached", "--name-only"])?
+            .trim()
+            .is_empty())
+    }
+
+    /// What git ignores here, a folder it ignores whole as one entry.
+    pub fn ignored_paths(&self) -> Result<Vec<String>> {
+        let output = self.run(&[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])?;
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// `git add -A`, the client's own state left out.
+    pub fn add_all_but_local_state(&self) -> Result<()> {
+        // git refuses a pathspec naming what it already ignores, even to exclude it.
+        if self.is_ignored(".fjord/local/state") {
+            return self.add_all();
+        }
+        self.run(&["add", "-A", "--", ".", ":(exclude).fjord/local"])
+            .map(drop)
+            .context("could not stage files")
+    }
+
     /// Paths left conflicted by a merge. Spec §9.1.
     pub fn unmerged_paths(&self) -> Result<Vec<String>> {
         let output = self.run(&["diff", "--name-only", "--diff-filter=U"])?;

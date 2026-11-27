@@ -33,13 +33,14 @@
 //! record is as private as the plaintext it sits beside: local, ignored, and
 //! removed when the checkout ends.
 
-use crate::cli::{DecryptArgs, EncryptArgs, ExitCode, GlobalArgs};
-use crate::cmd::{ensure_writable, load_identities, plural, shred, usage, write_atomically, Style};
+use crate::cli::{EncryptArgs, ExitCode, GlobalArgs};
+use crate::cmd::area::Area;
+use crate::cmd::{plural, shred, usage, write_atomically, Style};
 use crate::git::Git;
 use anyhow::{Context, Result};
-use fjord_core::crypto::{self, Recipients};
+use fjord_core::crypto::Identities;
 use fjord_core::vault::{self, Vault};
-use fjord_core::{doc, path as rules, scalar, store};
+use fjord_core::{doc, path as rules, scalar};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
@@ -52,8 +53,8 @@ const NAMED: usize = 12;
 
 // --- The record ------------------------------------------------------------
 
-/// One vault's checkout. Paths are relative to the vault, with forward
-/// slashes.
+/// One checkout: of a version 1 vault, whose directory is `vault`, or of a version 2 repository, for which it is empty.
+/// Paths are relative to what was checked out, with forward slashes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -68,6 +69,24 @@ pub struct Record {
     #[serde(default = "complete_by_default")]
     complete: bool,
     pub entries: Vec<Entry>,
+}
+
+impl Record {
+    /// How a list names what is checked out.
+    pub fn label(&self) -> &str {
+        match self.vault.as_str() {
+            "" => "the repository",
+            vault => vault,
+        }
+    }
+
+    /// What names it on the command line.
+    pub fn argument(&self) -> &str {
+        match self.vault.as_str() {
+            "" => ".",
+            vault => vault,
+        }
+    }
 }
 
 fn complete_by_default() -> bool {
@@ -191,7 +210,7 @@ fn remove_record(root: &Path, vault: &str) {
 /// Operating-system and editor droppings. They are not documents: encrypting
 /// them would put a `.DS_Store` in the history, and leaving them would leave
 /// plaintext in the vault forever. They are removed at check-in.
-fn is_noise(relative: &str) -> bool {
+pub(crate) fn is_noise(relative: &str) -> bool {
     let leaf = relative.rsplit('/').next().unwrap_or(relative);
     matches!(leaf, ".DS_Store" | "Thumbs.db" | "desktop.ini")
         || leaf.starts_with("._")
@@ -219,8 +238,8 @@ fn join(directory: Option<&str>, name: &str) -> String {
     }
 }
 
-fn on_disk(vault: &Vault, relative: &str) -> PathBuf {
-    let mut path = vault.path.clone();
+fn on_disk(area: &Area, relative: &str) -> PathBuf {
+    let mut path = area.path().to_path_buf();
     for component in relative.split('/') {
         path.push(component);
     }
@@ -229,48 +248,56 @@ fn on_disk(vault: &Vault, relative: &str) -> PathBuf {
 
 // --- decrypt <vault> --------------------------------------------------------
 
-/// Start a checkout: decrypt every document in `vault` beside its payload.
+/// What a checkout is begun for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// To work on the files, which git must go on ignoring.
+    Editing,
+    /// To make the area plaintext for good (spec §6.7): every file is decrypted, and git will see them.
+    Conversion,
+}
+
+/// Start a checkout: decrypt every document in `area` beside its payload.
 pub fn decrypt(
     root: &Path,
-    vault: &Vault,
-    _args: &DecryptArgs,
+    area: &Area,
+    purpose: Purpose,
+    loaded: Option<Identities>,
     global: &GlobalArgs,
 ) -> Result<ExitCode> {
-    if let Some(code) = ensure_writable(root)? {
-        return Ok(code);
-    }
-    if !vault.is_encrypted() {
+    let (name, argument) = (area.name(), area.argument());
+    if !area.is_encrypted() {
         return Ok(usage(format!(
-            "the {} vault is not encrypted, so there is nothing to decrypt. Its files are \
-             already readable. `fjord encrypt <vault> --permanent` makes it an encrypted vault",
-            vault.directory
+            "{name} is not encrypted, so there is nothing to decrypt. Its files are \
+             already readable. `fjord encrypt {argument} --permanent` makes it encrypted"
         )));
     }
-    if find(root, &vault.directory)?.is_some() {
+    if find(root, area.directory())?.is_some() {
         return Ok(usage(format!(
-            "the {0} vault is already checked out. `fjord encrypt {0}` checks it back in, or \
-             `fjord encrypt {0} --discard` throws the decrypted copies away",
-            vault.directory
+            "{name} is already checked out. `fjord encrypt {argument}` checks it back in, or \
+             `fjord encrypt {argument} --discard` throws the decrypted copies away"
         )));
     }
 
     // §6.6 (2): the guard must be intact and nothing may be in the clear
     // already, or the line between "recorded" and "stray" blurs.
-    let findings = crate::cmd::guard::inspect(root, &vault.directory)?;
+    let findings = crate::cmd::guard::inspect(root, area)?;
     if findings.unguarded {
+        let guard = match area.directory() {
+            "" => ".gitignore".to_string(),
+            directory => format!("{directory}/.gitignore"),
+        };
         return Ok(usage(format!(
-            "the {} vault has no plaintext-guard .gitignore (E208), and a checkout puts \
+            "{name} has no plaintext-guard .gitignore (E208), and a checkout puts \
              decrypted files where only that file keeps them out of a commit. Restore it \
-             first, with `git checkout -- {}/.gitignore`",
-            vault.directory, vault.directory
+             first, with `git checkout -- {guard}`"
         )));
     }
     if !findings.in_the_clear.is_empty() {
         return Ok(usage(format!(
-            "the {} vault already holds {} in the clear ({}). Encrypt {} with `fjord encrypt \
-             <path>` or move {} out first, so a checkout starts from a vault with nothing \
+            "{name} already holds {} in the clear ({}). Encrypt {} with `fjord encrypt \
+             <path>` or move {} out first, so a checkout starts with nothing \
              unrecorded in it",
-            vault.directory,
             plural(findings.in_the_clear.len(), "file", "files"),
             findings.in_the_clear.join(", "),
             if findings.in_the_clear.len() == 1 {
@@ -289,7 +316,7 @@ pub fn decrypt(
     // The record must stay out of version control (§6.6 (4)). Older
     // repositories may lack the line that ignores `.fjord/local/`.
     let git = Git::new(root);
-    let marker = record_relative(&vault.directory);
+    let marker = record_relative(area.directory());
     if git.is_repository() && !git.is_ignored(&marker) {
         return Ok(usage(
             "`.fjord/local/` is not ignored by git, so the checkout's record would be \
@@ -297,31 +324,34 @@ pub fn decrypt(
         ));
     }
 
-    // Validated now rather than at check-in: a vault that could not be
-    // written back to should not be decrypted.
-    recipients_of(vault)?;
-    let identities = load_identities(global)?;
+    // Validated now rather than at check-in: what could not be written back to should not be decrypted.
+    let (identities, _) = match area.keys(global, loaded)? {
+        Ok(keys) => keys,
+        Err(code) => return Ok(code),
+    };
 
     // §6.6 (3): everything is decrypted before anything is written, so a
     // failure halfway through leaves nothing behind.
-    let suffix = vault.suffix();
-    let machinery = vault.machinery();
+    let layout = area.layout();
+    let suffix = layout.suffix().to_string();
+    let machinery = area.machinery();
     let mut planned: Vec<(Entry, zeroize::Zeroizing<Vec<u8>>)> = Vec::new();
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut left: Vec<String> = Vec::new();
 
-    for content in vault
-        .contents()
-        .with_context(|| format!("could not read the {} vault", vault.directory))?
+    for content in area
+        .contents()?
         .into_iter()
         .filter(|content| content.is_payload)
     {
-        let stored = std::fs::read(on_disk(vault, &content.relative))
+        let stored = std::fs::read(on_disk(area, &content.relative))
             .with_context(|| format!("could not read {}", content.relative))?;
-        let loaded = store::load(vault, &stored, Some(&identities))
+        let loaded = layout
+            .load(&stored, Some(&identities))
             .with_context(|| format!("could not decrypt {}", content.relative))?;
 
-        // The container knows the real name where there is one (`id`
-        // vaults); otherwise it is the payload's own, suffix removed.
+        // The container knows the real name where there is one (files named
+        // by id); otherwise it is the payload's own, suffix removed.
         let plaintext = match &loaded.name {
             Some(name) => join(parent(&content.logical), name),
             None => content.logical.clone(),
@@ -333,6 +363,14 @@ pub fn decrypt(
                  decrypted",
                 content.relative
             )));
+        }
+        // Decrypted below the root, either would change what git sees of the other decrypted files. Its payload stays as
+        // it is, outside the checkout.
+        if purpose == Purpose::Editing
+            && matches!(leaf(&plaintext), ".gitignore" | ".gitattributes")
+        {
+            left.push(content.relative.clone());
+            continue;
         }
         if let Some(other) = seen.insert(plaintext.to_lowercase(), content.relative.clone()) {
             return Ok(usage(format!(
@@ -356,7 +394,7 @@ pub fn decrypt(
     // §6.6 (4): recorded before the first plaintext byte exists.
     let record = Record {
         version: RECORD_VERSION,
-        vault: vault.directory.clone(),
+        vault: area.directory().to_string(),
         tool: concat!("fjord ", env!("CARGO_PKG_VERSION")).to_string(),
         created_at: scalar::now_rfc3339_utc(),
         complete: false,
@@ -366,21 +404,51 @@ pub fn decrypt(
 
     let mut written: Vec<PathBuf> = Vec::new();
     for (entry, plaintext) in &planned {
-        let path = on_disk(vault, &entry.plaintext);
+        let path = on_disk(area, &entry.plaintext);
         if let Err(err) = write_new(&path, plaintext) {
             // Put things back as they were: the checkout never began.
             for path in &written {
                 shred(path);
             }
-            remove_record(root, &vault.directory);
+            remove_record(root, area.directory());
             return Err(anyhow::Error::new(err)
                 .context(format!(
-                    "could not write {}/{}",
-                    vault.directory, entry.plaintext
+                    "could not write {}",
+                    path_of(area, &entry.plaintext)
                 ))
                 .context("the checkout was undone and nothing was left behind"));
         }
         written.push(path);
+    }
+
+    // A `.gitignore` below the guard can let a file back in, and a file git already follows is not ignored at all. Ask
+    // git, and take the checkout back if it would see any of them.
+    if purpose == Purpose::Editing && git.is_repository() {
+        let visible = git.visible_paths()?;
+        let seen: Vec<String> = planned
+            .iter()
+            .map(|(entry, _)| path_of(area, &entry.plaintext))
+            .filter(|path| visible.contains(path))
+            .collect();
+        if !seen.is_empty() {
+            for path in &written {
+                shred(path);
+            }
+            remove_emptied_directories(
+                area,
+                &planned
+                    .iter()
+                    .map(|(entry, _)| entry.plaintext.clone())
+                    .collect(),
+            );
+            remove_record(root, area.directory());
+            return Ok(usage(format!(
+                "git would not ignore {} ({}), so a commit made with git could record it. The checkout was undone and \
+                 nothing was left behind. Look for a rule in a .gitignore below the guard that lets it in",
+                plural(seen.len(), "decrypted file", "decrypted files"),
+                seen.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ")
+            )));
+        }
     }
 
     // Every file exists: from here a missing one really is a deletion.
@@ -391,13 +459,14 @@ pub fn decrypt(
     write_record(root, &record)?;
 
     if global.json {
+        let mut report = serde_json::json!({
+            "files": record.entries.iter().map(|e| e.plaintext.clone()).collect::<Vec<_>>(),
+            "leftEncrypted": left,
+        });
+        report[json_key(area)] = serde_json::json!(argument);
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "vault": vault.directory,
-                "files": record.entries.iter().map(|e| e.plaintext.clone()).collect::<Vec<_>>(),
-            }))
-            .unwrap_or_else(|_| "{}".to_string())
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
         );
         return Ok(ExitCode::Ok);
     }
@@ -408,13 +477,21 @@ pub fn decrypt(
             "  {} {} in {}",
             style.good("decrypted"),
             plural(planned.len(), "document", "documents"),
-            vault.directory
+            area.label()
         );
+        for payload in &left {
+            println!(
+                "  {}",
+                style.dim(&format!(
+                    "left encrypted: {payload} (decrypted, it would change what git ignores)"
+                ))
+            );
+        }
         println!();
         println!("  Edit them where they are. They sit beside their .age files, and git");
-        println!("  ignores them. Then check the vault back in:");
+        println!("  ignores them. Then check them back in:");
         println!();
-        println!("      fjord encrypt {}", vault.directory);
+        println!("      fjord encrypt {argument}");
         println!();
         println!(
             "  {}",
@@ -428,6 +505,22 @@ pub fn decrypt(
     Ok(ExitCode::Ok)
 }
 
+/// A file of an area as a path from the repository's root.
+fn path_of(area: &Area, relative: &str) -> String {
+    match area.directory() {
+        "" => relative.to_string(),
+        directory => format!("{directory}/{relative}"),
+    }
+}
+
+/// The key `--json` names the area by.
+fn json_key(area: &Area) -> &'static str {
+    match area {
+        Area::Vault(_) => "vault",
+        Area::Repository(_) => "repository",
+    }
+}
+
 /// Why a decrypted name cannot be used, if it cannot.
 fn unusable_name(plaintext: &str, suffix: &str, machinery: &[String]) -> Option<String> {
     if let Some(code) = rules::check_manifest_path(plaintext) {
@@ -439,7 +532,12 @@ fn unusable_name(plaintext: &str, suffix: &str, machinery: &[String]) -> Option<
         ));
     }
     if machinery.iter().any(|name| name == plaintext) {
-        return Some("is the name of a file the vault keeps for itself".to_string());
+        return Some("is the name of a file the format keeps for itself".to_string());
+    }
+    if plaintext.split('/').any(|component| component == ".git")
+        || plaintext.split('/').next() == Some(fjord_core::RESERVED_DIRECTORY)
+    {
+        return Some("is under a directory that holds no documents".to_string());
     }
     if is_noise(plaintext) {
         return Some(
@@ -464,28 +562,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn recipients_of(vault: &Vault) -> Result<Recipients> {
-    let recipients = crypto::parse_recipients(
-        &vault
-            .read_recipients()
-            .context("could not read the recipients file")?,
-    )
-    .with_context(|| {
-        format!(
-            "the {} vault's recipients file is not usable",
-            vault.directory
-        )
-    })?;
-    if recipients.is_empty() {
-        anyhow::bail!(
-            "the {} vault has no recipients, so nothing could be written back to it. \
-             Add one with `fjord key add`",
-            vault.directory
-        );
-    }
-    Ok(recipients)
-}
-
 // --- encrypt <vault> ---------------------------------------------------------
 
 /// What check-in will do with one file.
@@ -504,45 +580,41 @@ enum Kind {
     Added,
 }
 
-/// Check a vault back in: re-encrypt what changed, add what is new, remove
+/// Check an area back in: re-encrypt what changed, add what is new, remove
 /// what was deleted (after asking), and end the checkout.
 pub fn encrypt(
     root: &Path,
-    vault: &Vault,
+    area: &Area,
     args: &EncryptArgs,
+    loaded: Option<Identities>,
     global: &GlobalArgs,
 ) -> Result<ExitCode> {
-    if let Some(code) = ensure_writable(root)? {
-        return Ok(code);
-    }
+    let (name, argument) = (area.name(), area.argument());
     if args.keep {
         return Ok(usage(
-            "--keep applies to a single file. A vault is checked in whole",
+            "--keep applies to a single file. A checkout is checked in whole",
         ));
     }
-    if !vault.is_encrypted() {
+    if !area.is_encrypted() {
         return Ok(usage(format!(
-            "the {0} vault is not encrypted, so there is nothing to check in. \
-             `fjord encrypt {0} --permanent` makes it an encrypted vault",
-            vault.directory
+            "{name} is not encrypted, so there is nothing to check in. \
+             `fjord encrypt {argument} --permanent` makes it encrypted"
         )));
     }
 
-    let record = match find(root, &vault.directory)? {
+    let record = match find(root, area.directory())? {
         Some(record) => record,
         None => {
             return Ok(usage(format!(
-                "the {0} vault is not checked out. `fjord decrypt {0}` starts a checkout; a \
-                 single stray file is encrypted with `fjord encrypt <path>`",
-                vault.directory
+                "{name} is not checked out. `fjord decrypt {argument}` starts a checkout; a \
+                 single stray file is encrypted with `fjord encrypt <path>`"
             )))
         }
     };
 
-    let suffix = vault.suffix();
-    let contents = vault
-        .contents()
-        .with_context(|| format!("could not read the {} vault", vault.directory))?;
+    let layout = area.layout();
+    let suffix = layout.suffix().to_string();
+    let contents = area.contents()?;
     let in_the_clear: BTreeSet<String> = contents
         .iter()
         .filter(|content| !content.is_payload)
@@ -555,27 +627,37 @@ pub fn encrypt(
         .collect();
 
     if args.discard {
-        return discard(root, vault, &in_the_clear, args, global);
+        return discard(root, area, &in_the_clear, args, global);
     }
 
     if !record.complete {
         return Ok(usage(format!(
-            "decrypting the {0} vault was interrupted, so some documents were never written \
+            "decrypting {name} was interrupted, so some documents were never written \
              and checking in could mistake them for deletions. Nothing was changed. Run \
-             `fjord encrypt {0} --discard` to clear what was written, then `fjord decrypt {0}` \
-             again. Your payloads were not touched",
-            vault.directory
+             `fjord encrypt {argument} --discard` to clear what was written, then \
+             `fjord decrypt {argument}` again. Your payloads were not touched"
         )));
     }
+    // A link is not a document: encrypting what it points at would put another file into the history.
+    for path in &in_the_clear {
+        if std::fs::symlink_metadata(on_disk(area, path)).is_ok_and(|found| found.is_symlink()) {
+            return Ok(usage(format!(
+                "{} is a symbolic link. Nothing was changed. Remove it, or replace it with the file itself",
+                path_of(area, path)
+            )));
+        }
+    }
 
-    let recipients = recipients_of(vault)?;
-    let identities = load_identities(global)?;
+    let (identities, seal) = match area.keys(global, loaded)? {
+        Ok(keys) => keys,
+        Err(code) => return Ok(code),
+    };
 
     // §6.6 (7): a payload that changed while the vault was out is somebody
     // else's work. Refuse, and touch nothing.
     let mut conflicts = Vec::new();
     for entry in &record.entries {
-        let path = on_disk(vault, &entry.payload);
+        let path = on_disk(area, &entry.payload);
         match std::fs::read(&path) {
             Ok(bytes) if hex(&bytes) == entry.payload_hash => {}
             Ok(_) => conflicts.push(format!("{} changed", entry.payload)),
@@ -584,12 +666,11 @@ pub fn encrypt(
     }
     if !conflicts.is_empty() {
         return Ok(usage(format!(
-            "{} changed on disk since the vault was decrypted ({}), so checking in would \
+            "{} changed on disk since {name} was decrypted ({}), so checking in would \
              overwrite someone's work. Nothing was changed. Copy your edits aside, \
-             `fjord encrypt {} --discard`, and decrypt again",
+             `fjord encrypt {argument} --discard`, and decrypt again",
             plural(conflicts.len(), "payload", "payloads"),
-            conflicts.join("; "),
-            vault.directory
+            conflicts.join("; ")
         )));
     }
 
@@ -598,7 +679,7 @@ pub fn encrypt(
         .iter()
         .map(|entry| (entry.plaintext.as_str(), entry))
         .collect();
-    let id_naming = store::names_by_id(vault);
+    let id_naming = layout.names_by_id();
 
     let mut writes: Vec<Put> = Vec::new();
     let mut deleted: Vec<&Entry> = Vec::new();
@@ -609,15 +690,14 @@ pub fn encrypt(
             deleted.push(entry);
             continue;
         }
-        let bytes = read_plaintext(vault, &entry.plaintext)?;
+        let bytes = read_plaintext(area, &entry.plaintext)?;
         if hex(&bytes) == entry.plaintext_hash {
             continue;
         }
         writes.push(Put {
             plaintext: entry.plaintext.clone(),
             payload: entry.payload.clone(),
-            stored: store::store(vault, leaf(&entry.plaintext), &bytes, Some(&recipients))
-                .with_context(|| format!("could not encrypt {}", entry.plaintext))?,
+            stored: seal.seal(leaf(&entry.plaintext), &bytes)?,
             plaintext_hash: hex(&bytes),
             kind: Kind::Changed,
         });
@@ -646,7 +726,7 @@ pub fn encrypt(
             noise.push(path.clone());
             continue;
         }
-        let bytes = read_plaintext(vault, path)?;
+        let bytes = read_plaintext(area, path)?;
 
         let payload = if id_naming {
             let id = document_id(path, &bytes);
@@ -691,8 +771,7 @@ pub fn encrypt(
         writes.push(Put {
             plaintext: path.clone(),
             payload,
-            stored: store::store(vault, leaf(path), &bytes, Some(&recipients))
-                .with_context(|| format!("could not encrypt {path}"))?,
+            stored: seal.seal(leaf(path), &bytes)?,
             plaintext_hash: hex(&bytes),
             kind: Kind::Added,
         });
@@ -708,14 +787,14 @@ pub fn encrypt(
     // none of your identities is a recipient this fails here, and the
     // checkout is still intact.
     for write in &writes {
-        let expected = read_plaintext(vault, &write.plaintext)?;
-        let loaded = store::load(vault, &write.stored, Some(&identities));
+        let expected = read_plaintext(area, &write.plaintext)?;
+        let loaded = layout.load(&write.stored, Some(&identities));
         let ok = matches!(&loaded, Ok(loaded) if loaded.plaintext[..] == expected[..]);
         if !ok {
             return Ok(usage(format!(
                 "{} could not be read back after encrypting it, so nothing was written. \
-                 Check that one of your identities is in {}/recipients.txt",
-                write.plaintext, vault.directory
+                 Check that your identity holds a key it is encrypted to",
+                write.plaintext
             )));
         }
     }
@@ -726,7 +805,7 @@ pub fn encrypt(
     if !global.quiet && !global.json {
         report_plan(
             &Style::detect(),
-            vault,
+            area,
             changed,
             added,
             &deleted,
@@ -737,7 +816,7 @@ pub fn encrypt(
 
     if args.dry_run {
         if global.json {
-            print_json(vault, &writes, &deleted, true);
+            print_json(area, &writes, &deleted, true);
         } else if !global.quiet {
             println!();
             println!("  {}", Style::detect().dim("dry run: nothing was changed"));
@@ -746,7 +825,7 @@ pub fn encrypt(
     }
 
     if !deleted.is_empty() {
-        match confirm_deletions(&deleted, vault, args, global) {
+        match confirm_deletions(&deleted, area, args, global) {
             Confirmation::Yes => {}
             Confirmation::No => {
                 if !global.quiet {
@@ -761,20 +840,20 @@ pub fn encrypt(
     // --- Apply. Payloads first, then the record, and only then the
     // plaintext: until the last step the checkout is intact.
     for write in &writes {
-        let path = on_disk(vault, &write.payload);
+        let path = on_disk(area, &write.payload);
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)
                 .with_context(|| format!("could not create {}", directory.display()))?;
         }
         write_atomically(&path, &write.stored)
-            .with_context(|| format!("could not write {}/{}", vault.directory, write.payload))?;
+            .with_context(|| format!("could not write {}", path_of(area, &write.payload)))?;
     }
     for entry in &deleted {
-        std::fs::remove_file(on_disk(vault, &entry.payload))
-            .with_context(|| format!("could not remove {}/{}", vault.directory, entry.payload))?;
+        std::fs::remove_file(on_disk(area, &entry.payload))
+            .with_context(|| format!("could not remove {}", path_of(area, &entry.payload)))?;
     }
     for payload in &retargeted {
-        let _ = std::fs::remove_file(on_disk(vault, payload));
+        let _ = std::fs::remove_file(on_disk(area, payload));
     }
 
     // Rewrite the record to match, so that a run interrupted from here on
@@ -799,7 +878,7 @@ pub fn encrypt(
     write_record(root, &next)?;
 
     for path in &in_the_clear {
-        shred(&on_disk(vault, path));
+        shred(&on_disk(area, path));
     }
     // Directories that held only what this check-in removed: the plaintext
     // it shredded, and the payloads of deleted or moved documents.
@@ -809,11 +888,11 @@ pub fn encrypt(
         .chain(deleted.iter().map(|entry| entry.payload.clone()))
         .chain(retargeted.iter().cloned())
         .collect();
-    remove_emptied_directories(vault, &removed);
-    remove_record(root, &vault.directory);
+    remove_emptied_directories(area, &removed);
+    remove_record(root, area.directory());
 
     if global.json {
-        print_json(vault, &writes, &deleted, false);
+        print_json(area, &writes, &deleted, false);
         return Ok(ExitCode::Ok);
     }
     if !global.quiet {
@@ -822,7 +901,7 @@ pub fn encrypt(
         println!(
             "  {} {} is encrypted again. Nothing is in the clear.",
             style.good("checked in:"),
-            vault.directory
+            area.label()
         );
         println!(
             "  {}",
@@ -849,21 +928,21 @@ pub(crate) fn document_id(path: &str, bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn read_plaintext(vault: &Vault, relative: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    std::fs::read(on_disk(vault, relative))
+fn read_plaintext(area: &Area, relative: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    std::fs::read(on_disk(area, relative))
         .map(zeroize::Zeroizing::new)
-        .with_context(|| format!("could not read {}/{relative}", vault.directory))
+        .with_context(|| format!("could not read {}", path_of(area, relative)))
 }
 
 /// Remove directories that shredding `files` left empty, walking up towards
-/// the vault root and stopping at anything that is not empty. A directory
+/// its root and stopping at anything that is not empty. A directory
 /// that was already empty before the checkout is none of our business.
-fn remove_emptied_directories(vault: &Vault, files: &BTreeSet<String>) {
+fn remove_emptied_directories(area: &Area, files: &BTreeSet<String>) {
     for file in files {
         let mut directory = parent(file);
         while let Some(current) = directory {
             // Fails, harmlessly, unless the directory is empty.
-            if std::fs::remove_dir(on_disk(vault, current)).is_err() {
+            if std::fs::remove_dir(on_disk(area, current)).is_err() {
                 break;
             }
             directory = parent(current);
@@ -873,7 +952,7 @@ fn remove_emptied_directories(vault: &Vault, files: &BTreeSet<String>) {
 
 fn discard(
     root: &Path,
-    vault: &Vault,
+    area: &Area,
     in_the_clear: &BTreeSet<String>,
     args: &EncryptArgs,
     global: &GlobalArgs,
@@ -883,7 +962,7 @@ fn discard(
             println!(
                 "  would discard {} in {}",
                 plural(in_the_clear.len(), "decrypted file", "decrypted files"),
-                vault.directory
+                area.label()
             );
         }
         return Ok(ExitCode::Ok);
@@ -898,7 +977,7 @@ fn discard(
         eprintln!(
             "Discard {} in {} without saving? Edits made since `fjord decrypt` are lost.",
             plural(in_the_clear.len(), "decrypted file", "decrypted files"),
-            vault.directory
+            area.label()
         );
         eprint!("Continue? [y/N]: ");
         let _ = std::io::stderr().flush();
@@ -912,17 +991,17 @@ fn discard(
         }
     }
     for path in in_the_clear {
-        shred(&on_disk(vault, path));
+        shred(&on_disk(area, path));
     }
-    remove_emptied_directories(vault, in_the_clear);
-    remove_record(root, &vault.directory);
+    remove_emptied_directories(area, in_the_clear);
+    remove_record(root, area.directory());
     if !global.quiet {
         let style = Style::detect();
         println!(
             "  {} {} in {}",
             style.good("discarded"),
             plural(in_the_clear.len(), "decrypted file", "decrypted files"),
-            vault.directory
+            area.label()
         );
     }
     Ok(ExitCode::Ok)
@@ -936,7 +1015,7 @@ enum Confirmation {
 
 fn confirm_deletions(
     deleted: &[&Entry],
-    vault: &Vault,
+    area: &Area,
     args: &EncryptArgs,
     global: &GlobalArgs,
 ) -> Confirmation {
@@ -962,7 +1041,7 @@ fn confirm_deletions(
     eprintln!(
         "Remove the encrypted copies of {} deleted from {}? Git history still holds them.",
         plural(deleted.len(), "document", "documents"),
-        vault.directory
+        area.label()
     );
     eprint!("Continue? [y/N]: ");
     let _ = std::io::stderr().flush();
@@ -977,7 +1056,7 @@ fn confirm_deletions(
 
 fn report_plan(
     style: &Style,
-    vault: &Vault,
+    area: &Area,
     changed: usize,
     added: usize,
     deleted: &[&Entry],
@@ -988,7 +1067,7 @@ fn report_plan(
     if unchanged_note {
         println!(
             "  {}",
-            style.dim(&format!("{}: nothing changed", vault.directory))
+            style.dim(&format!("{}: nothing changed", area.label()))
         );
     }
     let list = |label: &str, names: Vec<&str>| {
@@ -1029,7 +1108,7 @@ fn report_plan(
     );
 }
 
-fn print_json(vault: &Vault, writes: &[Put], deleted: &[&Entry], dry_run: bool) {
+fn print_json(area: &Area, writes: &[Put], deleted: &[&Entry], dry_run: bool) {
     let names = |kind: Kind| -> Vec<String> {
         writes
             .iter()
@@ -1037,16 +1116,16 @@ fn print_json(vault: &Vault, writes: &[Put], deleted: &[&Entry], dry_run: bool) 
             .map(|w| w.plaintext.clone())
             .collect()
     };
+    let mut report = serde_json::json!({
+        "dryRun": dry_run,
+        "changed": names(Kind::Changed),
+        "added": names(Kind::Added),
+        "removed": deleted.iter().map(|e| e.plaintext.clone()).collect::<Vec<_>>(),
+    });
+    report[json_key(area)] = serde_json::json!(area.argument());
     println!(
         "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "vault": vault.directory,
-            "dryRun": dry_run,
-            "changed": names(Kind::Changed),
-            "added": names(Kind::Added),
-            "removed": deleted.iter().map(|e| e.plaintext.clone()).collect::<Vec<_>>(),
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_string())
     );
 }
 

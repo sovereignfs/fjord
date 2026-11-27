@@ -15,9 +15,11 @@
 //! plaintext inside one.
 
 use crate::cli::{DecryptArgs, EncryptArgs, ExitCode, GlobalArgs};
+use crate::cmd::area::Area;
+use crate::cmd::checkout::Purpose;
 use crate::cmd::{
-    find_root, load_identities, open_for_writing, open_repository, read_only_reason, repo_relative,
-    resolve_destination, usage, Sealer, Style, Writable,
+    ensure_writable, find_root, load_identities, open_for_writing, open_repository,
+    read_only_reason, repo_relative, resolve_destination, usage, Sealer, Style, Writable,
 };
 use anyhow::{Context, Result};
 use fjord_core::listing::FileKind;
@@ -68,7 +70,7 @@ pub fn encrypt(args: &EncryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
                  encrypted one. Without it, `fjord encrypt <vault>` checks a decrypted vault back in",
             ));
         }
-        return crate::cmd::checkout::encrypt(&root, &vault, args, global);
+        return crate::cmd::checkout::encrypt(&root, &Area::vault(vault), args, None, global);
     }
     if args.permanent || !args.recipient.is_empty() || args.commit {
         return Ok(usage(
@@ -249,7 +251,11 @@ pub fn decrypt(args: &DecryptArgs, global: &GlobalArgs) -> Result<ExitCode> {
                  one. Without it, `fjord decrypt <vault>` only decrypts the vault for editing",
             ));
         }
-        return crate::cmd::checkout::decrypt(&root, &vault, args, global);
+        if let Some(code) = ensure_writable(&root)? {
+            return Ok(code);
+        }
+        let area = Area::vault(vault);
+        return crate::cmd::checkout::decrypt(&root, &area, Purpose::Editing, None, global);
     }
     if args.permanent || args.yes || args.commit {
         return Ok(usage(
@@ -322,9 +328,31 @@ fn encrypt_in_repository(
 ) -> Result<ExitCode> {
     let root = repository.root();
     if relative.is_empty() {
-        return Ok(usage(
-            "encrypting the repository as a whole is not something this build does in version 2 yet",
-        ));
+        if args.permanent {
+            if args.keep || args.dry_run || args.discard {
+                return Ok(usage(
+                    "--keep, --dry-run and --discard are for a checkout. --permanent makes the repository an encrypted \
+                     one, for good",
+                ));
+            }
+            return crate::cmd::convert::encrypt_repository(
+                repository,
+                &crate::cmd::convert::Options {
+                    recipients: &args.recipient,
+                    yes: args.yes,
+                    commit: args.commit,
+                },
+                global,
+            );
+        }
+        if !args.recipient.is_empty() || args.commit {
+            return Ok(usage(
+                "--recipient and --commit go with --permanent, which makes a plaintext repository an encrypted one. \
+                 Without it, `fjord encrypt .` checks a decrypted repository back in",
+            ));
+        }
+        let area = Area::Repository(Box::new(repository.clone()));
+        return crate::cmd::checkout::encrypt(root, &area, args, None, global);
     }
     if args.permanent
         || !args.recipient.is_empty()
@@ -437,9 +465,31 @@ fn decrypt_in_repository(
     global: &GlobalArgs,
 ) -> Result<ExitCode> {
     if relative.is_empty() {
-        return Ok(usage(
-            "decrypting the repository as a whole is not something this build does in version 2 yet",
-        ));
+        if args.out.is_some() {
+            return Ok(usage(
+                "--out applies to a single file. A repository is decrypted in place, beside its payloads (spec §6.6)",
+            ));
+        }
+        if args.permanent {
+            return crate::cmd::convert::decrypt_repository(
+                repository,
+                &crate::cmd::convert::Options {
+                    recipients: &[],
+                    yes: args.yes,
+                    commit: args.commit,
+                },
+                global,
+            );
+        }
+        if args.yes || args.commit {
+            return Ok(usage(
+                "--yes and --commit go with --permanent, which makes an encrypted repository a plaintext one. Without it, \
+                 `fjord decrypt .` only decrypts it for editing",
+            ));
+        }
+        let area = Area::Repository(Box::new(repository.clone()));
+        let root = repository.root();
+        return crate::cmd::checkout::decrypt(root, &area, Purpose::Editing, None, global);
     }
     if args.permanent || args.yes || args.commit {
         return Ok(usage(

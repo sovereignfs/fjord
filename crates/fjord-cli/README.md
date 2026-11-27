@@ -118,8 +118,8 @@ Each command has its own section below. Every command takes the options listed u
 ### Version 2 repositories
 
 A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
-§2, §6). The commands are moving to it one by one: `verify`, `ls`, `grep`, `status`, `new`, `open`, and `encrypt` and
-`decrypt` of one file work in it. The others still refuse to write it.
+§2, §6). The commands are moving to it one by one: `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt` and
+`decrypt` work in it. The others still refuse to write it.
 
 Writing to an encrypted one needs your identity (`--identity`, or `~/.config/fjord/identity.txt`), holding the repository's
 recipient: what is written can then be read back, and is written to no other key. A commit Fjord makes there refuses while
@@ -449,6 +449,26 @@ If `fjord decrypt <vault>` is interrupted, the record says so, and check-in
 refuses (the files that were never written would otherwise look deleted). Run
 `fjord encrypt <vault> --discard`, then decrypt again; your payloads were
 never touched.
+
+#### A whole version 2 repository
+
+In a [version 2 repository](#version-2-repositories) the repository takes the vault's place, named `.`:
+
+```bash
+fjord decrypt .                          # check it out: every payload decrypted beside itself
+fjord encrypt .                          # check it in (--dry-run, --yes, --discard as above)
+fjord encrypt . --permanent              # make a plaintext repository an encrypted one
+fjord decrypt . --permanent              # make an encrypted one plaintext
+```
+
+The checkout keeps the same rules. A payload that decrypts to a `.gitignore` or `.gitattributes` stays encrypted, since the
+file would change what git ignores, and a checkout git would still see any decrypted file of is undone.
+
+`--permanent` encrypts to one key: your identity's, or the one `--recipient` names, which one of your identities has to hold.
+`README.md` stays readable. Nested `.gitignore` and `.gitattributes` files are encrypted with the rest and stop applying, and
+it says so first. It is refused while changes are staged, while git ignores files there (they would be committed,
+encrypted), where there is a symbolic link, an `.age` file or another git repository inside, and for a site. `--commit`,
+either way, needs a clean working tree. What was committed in the clear stays in the history.
 
 ### `fjord open <path>`
 
