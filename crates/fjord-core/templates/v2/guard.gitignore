@@ -1,0 +1,13 @@
+# Plaintext guard for an encrypted Fjord repository (spec §6.5).
+#
+# Ignore everything, then allow back only what belongs in the clear and the
+# encrypted payloads. This is what stops a decrypted working copy (say you ran
+# `age -d` to edit a file in another editor and forgot to clean up) from being
+# committed in the clear. Do not remove these lines.
+*
+!*/
+!*.age
+!/fjord.json
+!/.gitignore
+!/.gitattributes
+!/README.md

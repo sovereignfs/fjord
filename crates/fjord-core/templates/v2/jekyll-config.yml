@@ -1,0 +1,16 @@
+title: {{name}}
+# Posts and drafts are in `content/`, the site's content: content/_posts and content/_drafts.
+collections_dir: content
+# The repository's own files are not part of the site.
+exclude:
+  - fjord.json
+  - README.md
+  - Gemfile
+  - Gemfile.lock
+# Posts have the post layout without each one naming it: a post written in Fjord has no `layout` key to write.
+defaults:
+  - scope:
+      path: ""
+      type: posts
+    values:
+      layout: post

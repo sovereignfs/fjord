@@ -311,6 +311,7 @@ SDK KDF. Settled since: a reader accepts a payload with several age stanzas and 
 | Task | Implemented |
 | --- | --- |
 | P21 | §2's format and the spec's version 2 text (§1–§12, version 1 in Appendix A); `verify` reads version 2 beside version 1 (`E113`, `E307`, `E308`, `W607`). Not yet: the writers, the retirement of vault codes, the v1-repository diagnostic, the rebuilt fixtures and the schema's vault parts, which P24 takes (P21 would otherwise have broken every writer, which still writes version 1) |
+| P22 | §2 and §6's planning and writing in `fjord-core`: new, adopted and converted version 2 repositories, their templates, and a writer to the one recipient. Not yet: the checkout and sync (P27), the commands (P27, P24), the module (P26) |
 
 Where this differs from the design above: a version 2 payload with several stanzas is a warning; the version 1 codes are not retired
 while version 1 is checked; `--json` keeps `vaults`, empty for version 2, and adds `repository`.

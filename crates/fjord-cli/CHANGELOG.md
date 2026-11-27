@@ -19,6 +19,8 @@ tagging it.
   is neither an object nor `null`), `E308` (a payload with no X25519 recipient) and `W607` (a payload with further recipients too).
   `--json` adds `repository`.
   **This build writes version 1 only:** every command that writes refuses a version 2 repository.
+- **`fjord-core` can make and write version 2 repositories** (RFC 0005): `scaffold::v2` and `adopt::v2` plan new, adopted and converted ones,
+  and `store::Writer` seals payloads to a repository's one recipient, only if one of your identities holds it. The commands still write version 1.
 - **`fjord-core`'s `site` module knows a site's images** (RFC 0004): `image_type` (PNG, JPEG, WebP, GIF and AVIF by their first bytes; never SVG), `image_dir` (an `images/` folder in the site's vault, or `assets/images/` for a Jekyll vault under an underscore directory, which Jekyll does not serve), `image_name`, `image_ref` (the form each engine reads) and `refers_to`. Nothing of the format changes; spec §1.1 says a client may present images as a library.
 
 ### Changed

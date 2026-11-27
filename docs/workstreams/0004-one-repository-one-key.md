@@ -1,11 +1,11 @@
 # Workstream 0004 — One repository, one key
 
-**Status:** ⏳ Leg 1 in progress (P21 done)\
+**Status:** ⏳ Leg 1 in progress (P21, P22 done)\
 **Date:** November 2026\
 **Author:** Claude Code, from a design conversation with the owner (2026-11-27)\
 **Goal owner:** the repository's owner (kasunben)\
 **Governs:** [RFC 0005](../rfcs/0005-repository-encryption-on-the-suite-model.md); spec §1.3, §2, §3, §4 (withdrawn), §6, §7, §9, §10, §11, §12;
-[`docs/epics/web-5.md`](../epics/web-5.md) (P21–P26, 5a–5d)\
+[`docs/epics/web-5.md`](../epics/web-5.md) (P21–P27, 5a–5d)\
 **Research:** none of Fjord's. It builds on Sovereign's [RFC 0005](https://github.com/sovereignfs/sovereign/blob/develop/docs/rfcs/0005-end-to-end-encryption.md)
 and research 0008, and on Shopper's [RFC 0001](https://github.com/sovereignfs/shopper/blob/develop/docs/rfcs/0001-encryption-the-server-cannot-read.md)
 and [ADR 0001](https://github.com/sovereignfs/shopper/blob/develop/docs/adrs/0001-sign-in-on-sovereignfs-auth.md), which ran the same move first
@@ -24,7 +24,7 @@ one click, and nothing anyone wrote is lost on the way.
 
 - [x] The spec is version 2: no vaults, `encryption` and `content` in `fjord.json`, one recipient, the two layers in §11 (P21).
 - [ ] `fjord-core` writes and verifies version 2 and plans a migration from version 1; the CLI has one repository and one key, and `fjord migrate`
-      (P22–P25).
+      (P22–P25, P27).
 - [ ] `fjord-wasm` agrees with the CLI on every fixture, version 1 and 2 (P26).
 - [ ] Fjord Web signs in on `@sovereignfs/auth`, with no password reaching the server (5a.1).
 - [ ] The app key comes from core's key release or from Fjord's own app vault, and the person's age key is kept on the server wrapped under it,
@@ -74,7 +74,7 @@ write); whether password-sealed links move onto an SDK KDF (5c.3); how a native 
 
 | Leg | Name | Epic tasks | Gate? | Done when |
 | --- | --- | --- | --- | --- |
-| 1 | The format and the CLI | P21, P22, P23, P24, P25, P26 | **Yes**: the owner migrates their own repositories with `fjord migrate` and checks them with `age -d` before any web task depends on version 2 | Every fixture, version 1 and 2, gives the CLI's answer in the module too; a migrated repository verifies clean and every file decrypts with the one identity |
+| 1 | The format and the CLI | P21, P22, P23, P27, P24, P25, P26 | **Yes**: the owner migrates their own repositories with `fjord migrate` and checks them with `age -d` before any web task depends on version 2 | Every fixture, version 1 and 2, gives the CLI's answer in the module too; a migrated repository verifies clean and every file decrypts with the one identity |
 | 2 | Sign-in and the app key | 5a.1, 5a.2, 5a.3 | **Yes**: the owner signs in on a test instance as a local account, a core account and a linked one, on two browsers, before the key is moved onto it | No password reaches the server; the app key opens from either source and is gone with the session |
 | 3 | The age key | 5a.4 | No | The person's key is on the server wrapped, exports and imports with the CLI, and phase 2's IndexedDB key is moved |
 | 4 | Repositories with no vaults | 5b.1, 5b.2, 5b.3 | **Yes**: the owner moves their own connected repositories through the web prompt | Every kind browses and writes as version 2; a version 1 repository moves to what the CLI makes |
@@ -89,7 +89,7 @@ draft PR each; every commit builds and passes its checks, and nothing is pushed 
 
 ### Leg 1 — The format and the CLI
 
-**Epic tasks:** P21, P22, P23, P24, P25, P26
+**Epic tasks:** P21, P22, P23, P27, P24, P25, P26
 
 **Why here:** the CLI is the reference implementation, and every web task asks the format module what a repository is. The migration has to exist
 before anyone's repository can be version 2, and is cheapest to prove on the CLI, against real `age`.
@@ -97,6 +97,8 @@ before anyone's repository can be version 2, and is cheapest to prove on the CLI
 **Technical notes:**
 
 - The spec changed in P21 with the code that reads it (`docs/rfcs/README.md`); P22 and P23 correct it where the code shows it wrong.
+- P22 built the version 2 planners and writer beside version 1's, unused so far. P27 ports each command to version 2 (with the checkout and sync);
+  then P24 makes `init` write version 2 and removes version 1's writing.
 - P21 added version 2 beside version 1 so that nothing broke: the writers still write version 1 (`FORMAT_VERSION`), and version 2 fixtures are in
   `tests/fixtures/v2/`. P24 carries the flip: rebuild `conforming/`, move version 1's fixtures to `v1/`, and decide whether the vault codes are
   retired (then into the explained gaps in `diagnostics.rs`, with the CLI README saying why, or `readme_diagnostics.rs` fails).
@@ -212,3 +214,4 @@ exception or a fix before any release says it.
 | 0.1 | 2026-11-27 | Initial draft, from RFC 0005 and its nine decisions |
 | 0.2 | 2026-11-27 | RFC 0005 accepted by the owner; leg 1 may start |
 | 0.3 | 2026-11-27 | P21 done, additively (version 2 read beside version 1; the flip of fixtures, codes and schema moved to P24). Tasks are committed straight to `develop`, at the owner's request |
+| 0.4 | 2026-11-27 | P22 done: the version 2 planners and writer. The checkout and sync's merge, which are the command-line tool's, split into P27, before P24 |

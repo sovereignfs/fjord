@@ -65,10 +65,11 @@ pub mod vault;
 #[cfg(feature = "native")]
 pub mod verify;
 
-/// The format version this build **writes**, and so the only one it may write to.
+/// The format version the command-line tool and the module **write** today, and so the only one they may write to.
 ///
-/// A repository declaring a higher version is read-only: spec §10.1, invariant 4. Writers stamp this version; it rises to 2
-/// when they write version 2 (ROADMAP P22, P24).
+/// A repository declaring a higher version is read-only: spec §10.1, invariant 4. Version 1's writers stamp this version. The
+/// version 2 planners ([`scaffold::v2`], [`adopt::v2`]) and [`store::Writer`] stamp and write 2 on their own, for the commands
+/// that move to them (ROADMAP P27, P24, P26); this rises to 2 when those have.
 pub const FORMAT_VERSION: u32 = 1;
 
 /// The newest format version this build can **read** and check. A repository declaring more is
@@ -103,7 +104,7 @@ mod tests {
 
     #[test]
     fn this_build_reads_the_version_of_the_spec_and_writes_the_one_before_it() {
-        // The spec is version 2; this build reads it and writes version 1 until the writers move (ROADMAP P22, P24).
+        // The spec is version 2; this build reads it and writes version 1 until the writers move (ROADMAP P27, P24).
         assert_eq!(NEWEST_READABLE_VERSION, 2);
         assert_eq!(FORMAT_VERSION, 1);
     }

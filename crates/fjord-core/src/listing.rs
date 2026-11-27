@@ -40,7 +40,7 @@ pub struct ListedFile {
 
 /// Whether a path is invisible to the format: anything inside `.git`, and anything under the root
 /// `.fjord/`, which §2.2 reserves for client machinery to be ignored and preserved (§12).
-fn ignored(path: &str) -> bool {
+pub(crate) fn ignored(path: &str) -> bool {
     let mut parts = path.split('/');
     if parts.next() == Some(RESERVED_DIRECTORY) && path.contains('/') {
         return true;

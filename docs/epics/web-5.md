@@ -4,7 +4,7 @@ The detail of the tasks in this part of [`clients/web/ROADMAP.md`](../../clients
 in `fjord-core`, the CLI and `fjord-wasm` they need. The design is [RFC 0005](../rfcs/0005-repository-encryption-on-the-suite-model.md), with the owner's
 nine decisions of 2026-11-27; the order of work, leg by leg, is [workstream 0004](../workstreams/0004-one-repository-one-key.md).
 
-**Status:** planned on 2026-11-27; P21 done.
+**Status:** planned on 2026-11-27; P21 and P22 done.
 
 ## What the phase promises, and what it does not
 
@@ -24,6 +24,7 @@ nine decisions of 2026-11-27; the order of work, leg by leg, is [workstream 0004
 | P21 | Spec, fixtures and `verify`: format version 2 |
 | P22 | `fjord-core`: writing a version 2 repository |
 | P23 | `fjord-core`: the migration plan |
+| P27 | CLI: work in a version 2 repository |
 | P24 | CLI: one repository, one key |
 | P25 | CLI: `fjord migrate` |
 | P26 | `fjord-wasm`: version 2 and the migration plan |
@@ -95,7 +96,7 @@ retired codes explained; the `verify --json` output validates against the schema
 
 ### P22 `fjord-core`: writing a version 2 repository
 
-**Status:** 📋 Planned
+**Status:** ✅ Done: the planners and the writer; the checkout and sync's merge moved to P27
 
 **Design:** RFC 0005 §2, §6
 
@@ -107,6 +108,27 @@ exactly `encryption.recipient`, and refuses an identity whose public key is not 
 **Accepts when:** every plan, applied, verifies clean as version 2; the checkout tests of §6.6 pass per repository (nothing written before every file
 decrypts, publishing refused during it, nothing destroyed on a changed payload); a merge of divergent edits to one encrypted Doc round-trips; the
 pure subset still builds for `wasm32-unknown-unknown`.
+
+- **Done as:** additive, beside version 1, which the command-line tool and the module still write.
+  - **`scaffold::v2`** (pure): a new drive, plaintext or encrypted; a journal, either; a site, with its content in `content/` and engine files
+    that name no vault; the §6.5 guard added after a `.gitignore`'s own lines and taken off only as it was added; and a repository made encrypted
+    or plaintext (§6.7), keeping every field. Version 2 templates (`templates/v2/`).
+  - **`adopt::v2`** (pure): any kind; an encrypted adoption lists every file a checkout must encrypt (all but the four §6.5 names, at every
+    depth, content or not) and says when a `README.md` stays readable. Refused: a `fjord.json` or vault manifests already there, an encrypted site,
+    anything that would pass for a payload, a content directory with no file in it, an unusable path.
+  - **`store`:** `Layout` (from a vault or a version 2 manifest; the vault functions wrap it) and `Writer`, made only for a version 2
+    repository this build may write, whose `encryption` `verify` finds nothing wrong with, that is not a site, and whose one recipient is among
+    the user's identities. `crypto::one_recipient` and `Identities::holds`; `manifest::is_recipient_shaped`, so a secret key is never written
+    where a public one goes.
+  - **Decided:** a new encrypted repository gets no starter document (a plan cannot encrypt one); a journal has no `content` (Git keeps no empty
+    folder, and an empty one would be `E113`); conversion uses plain file names (§6.7); a plaintext repository left with a guard of someone's own
+    is reported (`still_ignored`), not edited. `listing.rs`, `journal.rs` and `site.rs` needed no change: they work on paths relative to a
+    directory, which is now the content.
+  - **Tests:** the planners' unit tests; `tests/v2_plans.rs`, every plan applied to a disk and verified, an encrypted adoption leaving exactly its
+    list in the clear until sealed, and a repository encrypted and made plaintext again with its files byte for byte; the writer's refusals and a
+    merge of divergent encrypted edits; `fjord-cli`'s `tests/v2_guard.rs`, the guard as `git` reads it. Each refusal switched off was caught.
+- **Not here:** the checkout and its record, sync's merge through git, and the acceptance criteria about them (they are the command-line tool's
+  code: **P27**); removing `vault.rs` and the version 1 planners (**P24**, once nothing uses them); the module's API (**P26**).
 
 ### P23 `fjord-core`: the migration plan
 
@@ -126,26 +148,49 @@ untouched. A repository in a checkout is refused.
 clean and in which every file decrypts with the one identity to the bytes it had; nothing in the plan deletes a file whose contents are not written
 elsewhere first.
 
+### P27 CLI: work in a version 2 repository
+
+**Status:** 📋 Planned
+
+**Design:** RFC 0005 §6; spec §6.6, §6.7, §9.1. Split from P22 and P24 on 2026-11-27: the checkout and sync's merge are the command-line tool's
+code. It comes **before P24**, so that no state has `init` making repositories that commands cannot work in.
+
+In an encrypted repository a `.gitignore` below the root is read after the root guard and can let a file back in (`fjord-cli`'s
+`tests/v2_guard.rs`), so every commit a command makes first refuses on any file in the clear (`E201`), such a `.gitignore` among them; before an
+adoption's checkout, which would encrypt it (it is in the plan's `to_encrypt`), the command says so.
+
+Every command that works in a repository works in a version 2 one, while `init` still makes version 1: `new`, `ls`, `grep`, `status`, `open`,
+`encrypt` and `decrypt` (the checkout of the repository, its record under `.fjord/local/`, and `--permanent` the conversion, from P22's planners),
+`sync` (decrypting both sides and their base, merging, and sealing through `store::Writer`), and `key new | show | replace` for the one identity
+(`replace` re-encrypts every file to a new key, commits, and says that history still opens with the old one). A command may write version 2 only
+once it is ported; the others keep refusing. The README is the command reference (`readme_commands.rs`).
+
+**Accepts when:** the checkout tests of §6.6 pass per repository (nothing written before every file decrypts, nothing published during it, nothing
+destroyed on a changed payload); `sync` resolves divergent edits to one encrypted Doc, and keeps both sides when it cannot; the cross-validation
+with the reference `age` binary passes both ways with the one recipient; the identity still arrives as a path or on stdin (invariant 2).
+
 ### P24 CLI: one repository, one key
 
 **Status:** 📋 Planned
 
-**Design:** RFC 0005 §6
+**Design:** RFC 0005 §6. After P27.
 
 **Carried from P21:** once nothing writes version 1, rebuild `tests/fixtures/conforming/` as version 2 and move today's version 1 fixtures to
 `tests/fixtures/v1/`; decide whether `verify` keeps checking a version 1 repository or reports only that it should be migrated (a new diagnostic),
 and if it stops, retire the version 1 codes (`E106`, `E108`, `E111`, `E202`, `E204`, `E207`, `E306`, `W601`, `W602`) into the explained gaps; take
 the vault parts out of the `verify --json` schema, as a breaking change of the CLI.
 
-`fjord init --kind … --encrypt | --no-encrypt` (journal encrypted by default, drive plaintext, site refuses `--encrypt`), with `--identity <file>`
-or a new identity written outside the repository with today's warning. `encrypt` and `decrypt` act on the repository (the checkout; `--permanent` the
-conversion). `key new | show | replace` for the one identity (`replace` re-encrypts every file to a new key, commits, and says that history still
-opens with the old one). `export <dir>` and `import <dir>` of the repository. Removed: `vault`, `rekey`, `key add | list | remove`, the vault
-arguments, `init --adopt --encrypt-existing`'s vault form (it applies to the repository). The README is the command reference
-(`readme_commands.rs`), and its "Changed since" section says what went. The identity still arrives as a path or on stdin (invariant 2).
+**Carried from P22:** the rebuilt `tests/fixtures/conforming/` is exactly `scaffold::v2::plan_new`'s plaintext drive (`welcome.md` at the root,
+the version 1 root `.gitignore` template), since `init`'s test holds its output to that fixture. Once nothing uses them, remove `vault.rs`, the version 1 planners of `scaffold` and `adopt` and the vault forms of `store`
+(the module with P26). `fjord-core` takes the recipient when a repository is made, so an encrypted `init` needs the identity before it plans.
 
-**Accepts when:** `fjord init x && cd x && fjord verify` exits 0 for each kind and each choice; the cross-validation with the reference `age` binary
-passes both ways with the one recipient; `readme_commands.rs` passes; a removed command exits 2 with a message naming what replaced it.
+`fjord init --kind … --encrypt | --no-encrypt` (journal encrypted by default, drive plaintext, site refuses `--encrypt`), with `--identity <file>`
+or a new identity written outside the repository with today's warning. `export <dir>` and `import <dir>` of the repository. Removed: `vault`,
+`rekey`, `key add | list | remove`, the vault arguments, `init --adopt --encrypt-existing`'s vault form (it applies to the repository). The README
+is the command reference (`readme_commands.rs`), and its "Changed since" section says what went.
+
+**Accepts when:** `fjord init x && cd x && fjord verify` exits 0 for each kind and each choice; `readme_commands.rs` passes; a removed command exits
+2 with a message naming what replaced it.
 
 ### P25 CLI: `fjord migrate`
 

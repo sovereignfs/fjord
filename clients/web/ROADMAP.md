@@ -191,8 +191,9 @@ Planned on 2026-11-27. Vaults go: the repository is the unit of encryption (form
 | #                                                                                    | Task                                             | Status     |
 | ------------------------------------------------------------------------------------ | ------------------------------------------------ | ---------- |
 | [P21](../../docs/epics/web-5.md#p21-spec-fixtures-and-verify-format-version-2)       | Spec, fixtures and `verify`: format version 2    | ✅ Done    |
-| [P22](../../docs/epics/web-5.md#p22-fjord-core-writing-a-version-2-repository)       | `fjord-core`: writing a version 2 repository     | 📋 Planned |
+| [P22](../../docs/epics/web-5.md#p22-fjord-core-writing-a-version-2-repository)       | `fjord-core`: writing a version 2 repository     | ✅ Done    |
 | [P23](../../docs/epics/web-5.md#p23-fjord-core-the-migration-plan)                   | `fjord-core`: the migration plan                 | 📋 Planned |
+| [P27](../../docs/epics/web-5.md#p27-cli-work-in-a-version-2-repository)              | CLI: work in a version 2 repository              | 📋 Planned |
 | [P24](../../docs/epics/web-5.md#p24-cli-one-repository-one-key)                      | CLI: one repository, one key                     | 📋 Planned |
 | [P25](../../docs/epics/web-5.md#p25-cli-fjord-migrate)                               | CLI: `fjord migrate`                             | 📋 Planned |
 | [P26](../../docs/epics/web-5.md#p26-fjord-wasm-version-2-and-the-migration-plan)     | `fjord-wasm`: version 2 and the migration plan   | 📋 Planned |
@@ -210,7 +211,7 @@ Planned on 2026-11-27. Vaults go: the repository is the unit of encryption (form
 | [5d.1](../../docs/epics/web-5.md#5d1-security-review-of-the-two-layers)              | Security review of the two layers                | 📋 Planned |
 | [5d.2](../../docs/epics/web-5.md#5d2-the-other-clients-designs-and-the-suites-words) | The other clients' designs and the suite's words | 📋 Planned |
 
-Order: P21–P26 (the format and the CLI first), then 5a (5a.1 before everything else in the web), 5b, 5c, 5d. Every web task needs P26; 5b.3 needs 5a.4.
+Order: P21, P22, P23, P27, P24, P25, P26 (the format and the CLI first), then 5a (5a.1 before everything else in the web), 5b, 5c, 5d. Every web task needs P26; 5b.3 needs 5a.4.
 
 ## Phase 4 — collaborative editing
 

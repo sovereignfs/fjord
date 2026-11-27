@@ -16,7 +16,8 @@ fjord-core = "0.3"
 - **Frontmatter is untrusted input.** It is read by safe Rust (`serde-saphyr`, in `fjord_core::yaml`); unknown keys and their order survive a rewrite, and a block that cannot be written back exactly
   is reported and left alone.
 - **Two format versions.** `verify` checks a version 2 repository (one `fjord.json`, spec §2–§12) and a version 1 repository of vaults
-  (Appendix A); everything that writes still writes version 1 (`FORMAT_VERSION`), and `NEWEST_READABLE_VERSION` is what is read.
+  (Appendix A); `NEWEST_READABLE_VERSION` is what is read. `scaffold::v2`, `adopt::v2` and `store::Writer` plan and write version 2; the
+  command-line tool and the module still write version 1 (`FORMAT_VERSION`) until they move to them.
 - **Rust 1.89 or newer.**
 
 Licence: MPL-2.0. The repository, the specification (CC0), the conformance fixtures every client must pass, and the issue tracker are at <https://github.com/sovereignfs/fjord>.
