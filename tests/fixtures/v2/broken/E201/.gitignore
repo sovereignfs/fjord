@@ -1,0 +1,9 @@
+# Everything is ignored but what an encrypted repository may hold in the clear, and the payloads (spec §6.5).
+*
+!*/
+!*.age
+!/fjord.json
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/Notes/plain.md

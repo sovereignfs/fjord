@@ -4,23 +4,29 @@
 
 //! End-to-end tests for `fjord init`.
 //!
-//! M2's acceptance criterion is one line — `fjord init x && cd x && fjord
-//! verify` exits 0 — and `the_acceptance_criterion` is exactly that. The
-//! rest guard the things a scaffolder gets wrong: writing over someone's
-//! files, producing a repository git will not commit, and drifting away
-//! from the fixture that defines what conforming looks like.
+//! The acceptance criterion is one line — `fjord init x && cd x && fjord verify` exits 0, for each kind and each choice —
+//! and the first test is exactly that. The rest guard the things a scaffolder gets wrong: writing over someone's files,
+//! producing a repository git will not commit, and losing or exposing the key an encrypted one is made for.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
-}
-
 /// Run the binary, with a git identity supplied through the environment so
 /// the commit works on a machine — or a CI runner — with no global config.
 fn fjord(arguments: &[&str]) -> Output {
+    command(&config(), arguments)
+        .output()
+        .expect("run the fjord binary")
+}
+
+/// A configuration directory of this test process's own, so that no test reads or writes the machine's identity.
+fn config() -> PathBuf {
+    static CONFIG: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(temp).path().join("config")
+}
+
+fn command(config: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fjord"));
     command
         .args(arguments)
@@ -31,11 +37,9 @@ fn fjord(arguments: &[&str]) -> Output {
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         // An identity in the ambient environment must not change what a
         // test does.
+        .env("FJORD_CONFIG_DIR", config)
         .env_remove("FJORD_IDENTITY");
-    match command.output() {
-        Ok(output) => output,
-        Err(err) => panic!("could not run the fjord binary: {err}"),
-    }
+    command
 }
 
 fn code_of(output: &Output) -> i32 {
@@ -96,159 +100,306 @@ fn collect(root: &Path, directory: &Path, out: &mut Vec<String>) {
 
 // --- The acceptance criterion --------------------------------------------
 
+/// `fjord init x && cd x && fjord verify` exits 0, for each kind and each choice (ROADMAP P24).
 #[test]
-fn the_acceptance_criterion() {
-    // `fjord init x && cd x && fjord verify` exits 0.
-    let temp = temp();
-    let target = temp.path().join("x");
-
-    let init = fjord(&["init", &target.to_string_lossy()]);
-    assert_eq!(
-        code_of(&init),
-        0,
-        "init failed: {}{}",
-        stdout_of(&init),
-        stderr_of(&init)
-    );
-
-    let verify = fjord(&["-C", &target.to_string_lossy(), "verify"]);
-    assert_eq!(
-        code_of(&verify),
-        0,
-        "verify failed on a freshly created repository: {}",
-        stdout_of(&verify)
-    );
-}
-
-#[test]
-fn a_fresh_repository_warns_only_that_private_has_no_keys() {
-    let temp = temp();
-    let target = temp.path().join("x");
-    assert_eq!(code_of(&fjord(&["init", &target.to_string_lossy()])), 0);
-
-    let verify = fjord(&["-C", &target.to_string_lossy(), "verify", "--json"]);
-    let report: Value = match serde_json::from_str(&stdout_of(&verify)) {
-        Ok(report) => report,
-        Err(err) => panic!("{err}: {}", stdout_of(&verify)),
-    };
-
-    assert_eq!(report["counts"]["errors"], Value::from(0));
-    assert_eq!(report["counts"]["warnings"], Value::from(1));
-    assert_eq!(report["conforms"], Value::Bool(true));
-
-    let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
-    assert_eq!(diagnostics.len(), 1);
-    // W602: valid, and deliberately unwritable until a key is added.
-    assert_eq!(diagnostics[0]["code"], Value::from("W602"));
-
-    // And --strict makes that warning fail, as it should.
-    let strict = fjord(&["-C", &target.to_string_lossy(), "verify", "--strict"]);
-    assert_eq!(code_of(&strict), 1);
-}
-
-#[test]
-fn a_plaintext_repository_is_completely_clean() {
-    let temp = temp();
-    let target = temp.path().join("x");
-    assert_eq!(
-        code_of(&fjord(&["init", &target.to_string_lossy(), "--no-encrypt"])),
-        0
-    );
-
-    let verify = fjord(&["-C", &target.to_string_lossy(), "verify", "--json"]);
-    let report: Value = serde_json::from_str(&stdout_of(&verify)).expect("JSON");
-    assert_eq!(report["counts"]["errors"], Value::from(0));
-    assert_eq!(
-        report["counts"]["warnings"],
-        Value::from(0),
-        "a plaintext repository should have nothing to warn about: {}",
-        stdout_of(&verify)
-    );
-
-    assert!(!target.join("Private/recipients.txt").exists());
-    assert!(!target.join("Private/.gitignore").exists());
-}
-
-// --- Agreement with the fixture ------------------------------------------
-
-#[test]
-fn init_produces_what_the_conforming_fixture_describes() {
-    let temp = temp();
-    let target = temp.path().join("x");
-    assert_eq!(code_of(&fjord(&["init", &target.to_string_lossy()])), 0);
-
-    assert_eq!(
-        files_in(&target),
-        files_in(&fixtures().join("conforming")),
-        "init and the conforming fixture disagree about what a repository contains"
-    );
-}
-
-#[test]
-fn the_static_files_are_byte_identical_to_the_fixture() {
-    // These are generated from the same templates the fixture was built
-    // from. If they drift, one of the two is lying about the format.
-    let temp = temp();
-    let target = temp.path().join("x");
-    assert_eq!(code_of(&fjord(&["init", &target.to_string_lossy()])), 0);
-
-    let conforming = fixtures().join("conforming");
-    for relative in [
-        ".gitattributes",
-        ".gitignore",
-        "README.md",
-        "Private/.gitignore",
+fn every_kind_and_choice_makes_a_repository_that_verifies() {
+    for (arguments, kind, encrypted) in [
+        (&[][..], "drive", false),
+        (&["--no-encrypt"], "drive", false),
+        (&["--encrypt"], "drive", true),
+        (&["--kind", "journal"], "journal", true),
+        (&["--kind", "journal", "--no-encrypt"], "journal", false),
+        (&["--kind", "ssg", "--engine", "astro"], "ssg", false),
+        (&["--kind", "ssg", "--engine", "jekyll"], "ssg", false),
     ] {
-        let generated = std::fs::read_to_string(target.join(relative)).expect(relative);
-        let fixture = std::fs::read_to_string(conforming.join(relative)).expect(relative);
+        let temp = temp();
+        let target = temp.path().join("x");
+        let root = target.to_string_lossy().into_owned();
+        let mut all = vec!["--no-input", "init", root.as_str()];
+        all.extend_from_slice(arguments);
+        let init = fjord(&all);
+        assert_eq!(code_of(&init), 0, "{arguments:?}: {}", stderr_of(&init));
+
+        let verify = fjord(&["-C", &root, "verify", "--strict", "--json"]);
+        assert_eq!(code_of(&verify), 0, "{arguments:?}: {}", stdout_of(&verify));
+        let report: Value = serde_json::from_str(&stdout_of(&verify)).expect("JSON");
+        assert_eq!(report["formatVersion"], 2, "{arguments:?}");
+        assert_eq!(report["repositoryKind"], kind, "{arguments:?}");
         assert_eq!(
-            generated, fixture,
-            "{relative} has drifted from the fixture"
+            report["repository"]["encrypted"], encrypted,
+            "{arguments:?}"
+        );
+        assert_eq!(git(&target, &["rev-list", "--count", "HEAD"]), "1");
+        let mut tracked: Vec<String> = git(&target, &["ls-files"])
+            .lines()
+            .map(String::from)
+            .collect();
+        tracked.sort();
+        assert_eq!(
+            tracked,
+            files_in(&target),
+            "{arguments:?}: a file was left out of the first commit"
         );
     }
+}
 
-    // recipients.txt is the one exception: the fixture carries a placeholder
-    // key so that it emits no W602, while a fresh one deliberately has none.
-    // The instructions must still match.
-    let generated = std::fs::read_to_string(target.join("Private/recipients.txt")).expect("read");
-    let fixture = std::fs::read_to_string(conforming.join("Private/recipients.txt")).expect("read");
-    assert!(
-        fixture.starts_with(generated.trim_end()),
-        "the recipients file instructions have drifted from the fixture"
+#[test]
+fn a_new_drive_has_a_document_and_an_encrypted_one_has_only_the_four_files() {
+    let temp = temp();
+    let plain = temp.path().join("plain");
+    assert_eq!(code_of(&fjord(&["init", &plain.to_string_lossy()])), 0);
+    assert_eq!(
+        files_in(&plain),
+        [
+            ".gitattributes",
+            ".gitignore",
+            "README.md",
+            "fjord.json",
+            "welcome.md"
+        ]
     );
+    let encrypted = temp.path().join("encrypted");
+    assert_eq!(
+        code_of(&fjord(&["init", &encrypted.to_string_lossy(), "--encrypt"])),
+        0
+    );
+    assert_eq!(
+        files_in(&encrypted),
+        [".gitattributes", ".gitignore", "README.md", "fjord.json"]
+    );
+}
+
+// --- The key ---------------------------------------------------------------
+
+fn recipient_in(root: &Path) -> String {
+    manifest_of(root)["encryption"]["recipient"]
+        .as_str()
+        .expect("a recipient")
+        .to_string()
+}
+
+fn run_with(config: &Path, arguments: &[&str]) -> Output {
+    command(config, arguments).output().expect("run fjord")
+}
+
+#[test]
+fn an_encrypted_repository_with_no_identity_gets_one_and_is_told_to_keep_it() {
+    let temp = temp();
+    let config = temp.path().join("config");
+    let target = temp.path().join("x");
+    let output = run_with(
+        &config,
+        &["--no-input", "init", &target.to_string_lossy(), "--encrypt"],
+    );
+    assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
+    let said = stdout_of(&output);
+    assert!(said.contains("Back up the identity file"), "{said}");
+    assert!(said.contains("README.md is not encrypted"), "{said}");
+    assert!(!said.contains("AGE-SECRET-KEY"), "{said}");
+
+    let identity = std::fs::read_to_string(config.join("identity.txt")).expect("an identity");
+    assert!(identity.contains(&format!("# public key: {}", recipient_in(&target))));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(config.join("identity.txt"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+    // And what it makes can be written to.
+    let made = run_with(
+        &config,
+        &["-C", &target.to_string_lossy(), "new", "a", "--no-edit"],
+    );
+    assert_eq!(code_of(&made), 0, "{}", stderr_of(&made));
+}
+
+#[test]
+fn an_identity_that_is_there_is_used_and_never_replaced() {
+    let temp = temp();
+    let config = temp.path().join("config");
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    assert_eq!(
+        code_of(&run_with(
+            &config,
+            &["init", &first.to_string_lossy(), "--encrypt"]
+        )),
+        0
+    );
+    let identity = std::fs::read(config.join("identity.txt")).expect("identity");
+    let output = run_with(
+        &config,
+        &["init", &second.to_string_lossy(), "--kind", "journal"],
+    );
+    assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
+    assert_eq!(
+        std::fs::read(config.join("identity.txt")).expect("identity"),
+        identity
+    );
+    assert_eq!(recipient_in(&first), recipient_in(&second));
+    assert!(!stdout_of(&output).contains("made now"));
+}
+
+#[test]
+fn an_identity_can_be_named_or_arrive_on_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let temp = temp();
+    let config = temp.path().join("config");
+    let key = temp.path().join("mine.txt");
+    let made = run_with(
+        &config,
+        &["key", "new", "--json", "--out", &key.to_string_lossy()],
+    );
+    assert_eq!(code_of(&made), 0, "{}", stderr_of(&made));
+    let recipient = serde_json::from_str::<Value>(&stdout_of(&made)).expect("JSON")["recipient"]
+        .as_str()
+        .expect("recipient")
+        .to_string();
+
+    let named = temp.path().join("named");
+    let output = run_with(
+        &config,
+        &[
+            "init",
+            &named.to_string_lossy(),
+            "--encrypt",
+            "--identity",
+            &key.to_string_lossy(),
+        ],
+    );
+    assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
+    assert_eq!(recipient_in(&named), recipient);
+
+    let piped = temp.path().join("piped");
+    let mut child = command(
+        &config,
+        &[
+            "--identity",
+            "-",
+            "init",
+            &piped.to_string_lossy(),
+            "--encrypt",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(&std::fs::read(&key).expect("read"))
+        .expect("write");
+    let output = child.wait_with_output().expect("run");
+    assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
+    assert_eq!(recipient_in(&piped), recipient);
+    assert!(
+        !config.join("identity.txt").exists(),
+        "an identity was made though one was given"
+    );
+}
+
+#[test]
+fn nothing_is_written_without_a_key_that_can_be_used() {
+    let temp = temp();
+    let target = temp.path().join("x");
+    let root = target.to_string_lossy().into_owned();
+    let refused = |config: &Path, arguments: &[&str], said: &str| {
+        let mut all = vec!["--no-input", "init", root.as_str(), "--encrypt"];
+        all.extend_from_slice(arguments);
+        let output = run_with(config, &all);
+        assert_eq!(code_of(&output), 2, "{said}: {}", stderr_of(&output));
+        assert!(stderr_of(&output).contains(said), "{}", stderr_of(&output));
+        assert!(!target.exists(), "{said}: something was written");
+    };
+    let config = temp.path().join("config");
+    refused(
+        &config,
+        &["--identity", "/nonexistent/identity.txt"],
+        "fjord key new",
+    );
+    // An identity inside the repository it would decrypt, or inside another (spec §11.3).
+    refused(&target.join("keys"), &[], "never stored");
+    let other = temp.path().join("other");
+    assert_eq!(
+        code_of(&run_with(&config, &["init", &other.to_string_lossy()])),
+        0
+    );
+    refused(&other.join("keys"), &[], "never stored");
+    assert!(!other.join("keys").exists());
+    let junk = temp.path().join("junk.txt");
+    std::fs::write(&junk, "not a key\n").expect("write");
+    refused(
+        &config,
+        &["--identity", &junk.to_string_lossy()],
+        "holds no age key",
+    );
+}
+
+#[test]
+fn a_plaintext_repository_needs_no_identity() {
+    let temp = temp();
+    let config = temp.path().join("config");
+    let target = temp.path().join("x");
+    let output = command(&config, &["init", &target.to_string_lossy()])
+        .env("FJORD_IDENTITY", "/nonexistent/identity.txt")
+        .output()
+        .expect("run");
+    assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
+    assert!(!config.exists());
+}
+
+#[test]
+fn flags_that_do_not_belong_are_refused_and_nothing_is_written() {
+    let temp = temp();
+    let target = temp.path().join("x");
+    for (arguments, said) in [
+        (
+            &["--kind", "ssg", "--engine", "astro", "--encrypt"][..],
+            "never encrypted",
+        ),
+        (
+            &["--kind", "ssg", "--engine", "astro", "--no-encrypt"],
+            "never encrypted",
+        ),
+        (&["--encrypt", "--no-encrypt"], "cannot be used with"),
+        (
+            &["--kind", "journal", "--engine", "astro"],
+            "--engine is for",
+        ),
+        (&["--content", "notes"], "--adopt"),
+        (&["--encrypt-existing"], "--adopt"),
+        (&["--vault", "notes"], "--content"),
+        (&["--kind", "ssg"], "--engine"),
+    ] {
+        let root = target.to_string_lossy().into_owned();
+        let mut all = vec!["--no-input", "init", root.as_str()];
+        all.extend_from_slice(arguments);
+        let output = fjord(&all);
+        assert_eq!(code_of(&output), 2, "{arguments:?}: {}", stderr_of(&output));
+        assert!(
+            stderr_of(&output).contains(said),
+            "{arguments:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(!target.exists(), "{arguments:?}");
+    }
 }
 
 // --- Git -----------------------------------------------------------------
 
 #[test]
-fn git_is_initialised_with_one_commit_on_main() {
+fn git_is_initialised_on_main() {
     let temp = temp();
     let target = temp.path().join("x");
     assert_eq!(code_of(&fjord(&["init", &target.to_string_lossy()])), 0);
-
-    assert!(
-        target.join(".git").is_dir(),
-        "no git repository was created"
-    );
-
-    let branch = git(&target, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    assert_eq!(branch, "main");
-
-    let count = git(&target, &["rev-list", "--count", "HEAD"]);
-    assert_eq!(count, "1", "expected exactly one commit");
-
-    // Every file written is tracked — including the ones inside the
-    // encrypted vault, whose §6.5 guard ignores everything by default.
-    let mut tracked: Vec<String> = git(&target, &["ls-files"])
-        .lines()
-        .map(|line| line.to_string())
-        .collect();
-    tracked.sort();
-    assert_eq!(
-        tracked,
-        files_in(&target),
-        "the first commit does not contain every file init wrote"
-    );
+    assert_eq!(git(&target, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
 }
 
 #[test]
@@ -335,27 +486,6 @@ fn an_existing_repository_is_not_scaffolded_twice() {
     assert!(stderr_of(&again).contains("not empty"));
 }
 
-#[test]
-fn identity_is_refused_until_key_add_exists() {
-    // Accepting it silently would produce a repository the user believes
-    // they can write to.
-    let temp = temp();
-    let target = temp.path().join("x");
-    let output = fjord(&[
-        "init",
-        &target.to_string_lossy(),
-        "--identity",
-        "/nonexistent/identity.txt",
-    ]);
-    assert_eq!(code_of(&output), 2);
-    assert!(
-        stderr_of(&output).contains("key add"),
-        "{}",
-        stderr_of(&output)
-    );
-    assert!(!target.exists(), "nothing should have been written");
-}
-
 // --- Options -------------------------------------------------------------
 
 #[test]
@@ -391,33 +521,24 @@ fn the_name_defaults_to_the_directory_and_can_be_overridden() {
 fn json_output_describes_what_was_created() {
     let temp = temp();
     let target = temp.path().join("x");
-    let output = fjord(&["init", &target.to_string_lossy(), "--json"]);
-    assert_eq!(code_of(&output), 0);
+    let output = fjord(&["init", &target.to_string_lossy(), "--encrypt", "--json"]);
+    assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
 
-    let document: Value = match serde_json::from_str(&stdout_of(&output)) {
-        Ok(document) => document,
-        Err(err) => panic!("{err}: {}", stdout_of(&output)),
-    };
-    assert_eq!(document["name"], Value::from("x"));
-    assert_eq!(document["git"]["initialised"], Value::Bool(true));
-    assert_eq!(document["git"]["branch"], Value::from("main"));
-
-    let vaults = document["vaults"].as_array().expect("vaults");
-    assert_eq!(vaults.len(), 2);
-    assert_eq!(vaults[0]["path"], Value::from("Public"));
-    assert_eq!(vaults[0]["encrypted"], Value::Bool(false));
-    assert_eq!(vaults[1]["path"], Value::from("Private"));
-    assert_eq!(vaults[1]["encrypted"], Value::Bool(true));
-
-    let files = document["files"].as_array().expect("files");
-    assert_eq!(files.len(), 9);
-
-    // The repository id is a ULID, and it is the one in the manifest.
+    let document: Value = serde_json::from_str(&stdout_of(&output)).expect("JSON");
+    assert_eq!(document["name"], "x");
+    assert_eq!(document["kind"], "drive");
+    assert_eq!(document["encrypted"], true);
+    assert_eq!(document["recipient"], recipient_in(&target));
+    assert!(document["identity"]
+        .as_str()
+        .is_some_and(|path| path.ends_with("identity.txt")));
+    assert_eq!(document["git"]["initialised"], true);
+    assert_eq!(document["git"]["branch"], "main");
+    assert_eq!(document["files"].as_array().expect("files").len(), 4);
     let id = document["repositoryId"].as_str().expect("repositoryId");
     assert_eq!(id.len(), 26);
-    assert!(std::fs::read_to_string(target.join("fjord.json"))
-        .expect("read")
-        .contains(id));
+    assert_eq!(manifest_of(&target)["id"], id);
+    assert!(!stdout_of(&output).contains("AGE-SECRET-KEY"));
 }
 
 #[test]
@@ -471,19 +592,8 @@ fn every_identifier_fjord_writes_is_lowercase() {
     let target = temp.path().join("x");
     assert_eq!(code_of(&fjord(&["init", &target.to_string_lossy()])), 0);
 
-    for arguments in [
-        vec!["-C", &*target.to_string_lossy(), "vault", "add", "Extra"],
-        vec![
-            "-C",
-            &*target.to_string_lossy(),
-            "new",
-            "Public/a.md",
-            "--no-edit",
-        ],
-    ] {
-        let output = fjord(&arguments);
-        assert_eq!(code_of(&output), 0, "{}", stderr_of(&output));
-    }
+    let made = fjord(&["-C", &target.to_string_lossy(), "new", "a.md", "--no-edit"]);
+    assert_eq!(code_of(&made), 0, "{}", stderr_of(&made));
 
     let mut all = Vec::new();
     for relative in files_in(&target) {
@@ -495,10 +605,9 @@ fn every_identifier_fjord_writes_is_lowercase() {
         }
     }
 
-    // fjord.json (1 + 3 vaults), three vault manifests, and two documents:
-    // far more than a handful, so this cannot pass by finding nothing.
+    // fjord.json and two documents, so this cannot pass by finding nothing.
     assert!(
-        all.len() >= 8,
+        all.len() >= 3,
         "expected to find identifiers, found {all:?}"
     );
     for (file, token) in &all {
@@ -561,10 +670,9 @@ fn init_records_the_generator_as_the_binary_reports_itself() {
     );
 }
 
-/// `vault add` rewrites fjord.json through the parsed map. What `init`
-/// recorded is not that command's to change (invariant 3), and in
-/// particular a later, newer build must not quietly claim to have made a
-/// repository it only added a vault to.
+/// Encrypting a repository rewrites fjord.json through the parsed map. What `init` recorded is not that command's to
+/// change (invariant 3), and in particular a later, newer build must not quietly claim to have made a repository it
+/// only encrypted.
 #[test]
 fn later_commands_leave_the_generator_alone() {
     let temp = temp();
@@ -585,12 +693,27 @@ fn later_commands_leave_the_generator_alone() {
     )
     .expect("write");
 
-    let added = fjord(&["-C", &target.to_string_lossy(), "vault", "add", "Extra"]);
-    assert_eq!(code_of(&added), 0, "{}", stderr_of(&added));
+    std::process::Command::new("git")
+        .current_dir(&target)
+        .args(["commit", "-qam", "Rename the generator"])
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .status()
+        .expect("git commit");
+    let root = target.to_string_lossy().into_owned();
+    let config = temp.path().join("config");
+    assert_eq!(code_of(&run_with(&config, &["key", "new"])), 0);
+    let encrypted = run_with(
+        &config,
+        &["-C", &root, "encrypt", ".", "--permanent", "--yes"],
+    );
+    assert_eq!(code_of(&encrypted), 0, "{}", stderr_of(&encrypted));
 
     assert_eq!(
         manifest_of(&target)["generator"],
         Value::from("fjord-desktop 9.9.9"),
-        "vault add rewrote the generator"
+        "encrypting rewrote the generator"
     );
 }

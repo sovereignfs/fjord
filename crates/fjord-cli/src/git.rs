@@ -146,6 +146,92 @@ impl Git {
             .collect())
     }
 
+    /// Every path at or below this directory that git would show as new or changed, each untracked file by itself: what
+    /// a `git add -A` would take. Relative to this directory, which need not be git's top level.
+    pub fn visible_paths(&self) -> Result<std::collections::BTreeSet<String>> {
+        // `status --porcelain` names paths from the top level, whatever directory it is run in.
+        let prefix = self.run_line(&["rev-parse", "--show-prefix"])?;
+        let output = self.run(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+            ".",
+        ])?;
+        Ok(output
+            .split('\0')
+            .filter_map(|entry| entry.get(3..))
+            .filter_map(|path| path.strip_prefix(prefix.as_str()))
+            .map(String::from)
+            .collect())
+    }
+
+    /// Whether anything is staged for the next commit.
+    pub fn has_staged(&self) -> Result<bool> {
+        Ok(!self
+            .run(&["diff", "--cached", "--name-only"])?
+            .trim()
+            .is_empty())
+    }
+
+    /// What git ignores here, a folder it ignores whole as one entry. In a directory that is no repository yet, what it
+    /// would ignore once it is, found with a throwaway repository elsewhere so that nothing is written here.
+    pub fn ignored_paths(&self) -> Result<Vec<String>> {
+        let list = [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ];
+        let output = if self.is_repository() {
+            self.run(&list)?
+        } else {
+            let scratch = tempfile::tempdir().context("could not create a scratch directory")?;
+            let directory = scratch.path().join("git").to_string_lossy().into_owned();
+            self.run(&["init", "--bare", "--quiet", &directory])?;
+            let mut arguments = vec!["--git-dir", &directory, "--work-tree", "."];
+            arguments.extend(list);
+            self.run(&arguments)?
+        };
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// `git add -A`, the client's own state left out.
+    pub fn add_all_but_local_state(&self) -> Result<()> {
+        // git refuses a pathspec naming what it already ignores, even to exclude it.
+        if self.is_ignored(".fjord/local/state") {
+            return self.add_all();
+        }
+        self.run(&["add", "-A", "--", ".", ":(exclude).fjord/local"])
+            .map(drop)
+            .context("could not stage files")
+    }
+
+    /// Every path git follows.
+    pub fn tracked_paths(&self) -> Result<std::collections::BTreeSet<String>> {
+        let output = self.run(&["ls-files", "-z"])?;
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// Put every followed file back as the index has it. For undoing a rewrite begun from a clean tree.
+    pub fn restore_all(&self) -> Result<()> {
+        self.run(&["checkout", "--quiet", "--", "."])
+            .map(drop)
+            .context("could not restore the files")
+    }
+
     /// Paths left conflicted by a merge. Spec §9.1.
     pub fn unmerged_paths(&self) -> Result<Vec<String>> {
         let output = self.run(&["diff", "--name-only", "--diff-filter=U"])?;
@@ -273,6 +359,27 @@ impl Git {
         self.run_bytes(&["show", &format!(":{stage}:{path}")]).ok()
     }
 
+    /// A file as `revision` has it, or `None` when it has none.
+    pub fn show(&self, revision: &str, path: &str) -> Option<Vec<u8>> {
+        self.run_bytes(&["show", &format!("{revision}:{path}")])
+            .ok()
+    }
+
+    /// The commit two revisions last had in common.
+    pub fn merge_base(&self, one: &str, other: &str) -> Result<String> {
+        self.run_line(&["merge-base", one, other])
+    }
+
+    /// The paths that differ between two revisions, a rename as both its names.
+    pub fn changed_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let output = self.run(&["diff", "--name-only", "--no-renames", "-z", from, to])?;
+        Ok(output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
     /// `git merge-file`: a real three-way merge, by the same algorithm git
     /// itself uses.
     ///
@@ -305,6 +412,13 @@ impl Git {
         self.run(&["commit", "--no-edit", "-m", message])
             .map(drop)
             .context("could not commit the merge")
+    }
+
+    /// Undo the merge in progress, putting the working tree and the index back as they were before it.
+    pub fn merge_abort(&self) -> Result<()> {
+        self.run(&["merge", "--abort"])
+            .map(drop)
+            .context("could not undo the merge")
     }
 
     /// `git push`.

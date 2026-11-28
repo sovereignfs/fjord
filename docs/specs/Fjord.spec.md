@@ -2,9 +2,9 @@
 
 # The Fjord Repository Format
 
-**Version:** 1 (draft)
+**Version:** 2 (draft)
 **Status:** Draft. Not yet stable; breaking changes possible until declared stable.
-**Date:** 2026-11-03
+**Date:** 2026-11-27
 **Licence:** [CC0 1.0](#licence) (public domain)
 
 ---
@@ -19,6 +19,12 @@ The specification is the product. Fjord client applications are
 implementations of it, not owners of it. A conforming repository can be read,
 edited and fully recovered using a text editor, `git`, and `age` — with no
 Fjord software involved, at any point, ever.
+
+Version 2 makes the repository the unit: one `fjord.json`, and a repository
+encrypted as a whole to one key, or not at all. Version 1 divided a
+repository into vaults, each configured on its own.
+[Appendix A](#appendix-a--version-1-repositories) describes it, so that such a
+repository can be read and migrated.
 
 ### 1.1 Scope
 
@@ -52,13 +58,15 @@ RECOMMENDED, MAY and OPTIONAL are to be interpreted as described in
 | Term | Meaning |
 | --- | --- |
 | **Repository** | A Git repository containing `fjord.json` at its root. |
-| **Kind** | What a repository is for: `drive`, `journal` or `ssg`. Changes presentation only. See §3.1. |
-| **Vault** | A directory containing `fjord.vault.json`, at any depth but never inside another vault. The unit of encryption. See §2.3. |
-| **Fjord Doc** | A `.md` file in a vault whose frontmatter contains a valid `id`. |
-| **Vault file** | Any other file in a vault. First-class, synced and encrypted, but carries no Fjord metadata. |
+| **Kind** | What a repository is for: `drive`, `journal` or `ssg`. Changes presentation, and whether it may be encrypted. See §3.1. |
+| **Content** | The part of a repository its documents are in: the directory `content` names, else the whole repository. See §3.3. |
+| **Encrypted repository** | One whose `encryption` is an object. Every file in it is a payload, but for the few §6.5 names. |
+| **Payload** | A file encrypted with age, whose name ends in the suffix (§6.3). |
+| **Fjord Doc** | A `.md` file of a repository's content whose frontmatter contains a valid `id`; in an encrypted repository, what a payload decrypts to. See §8. |
+| **File** | Any other file of the content. First-class, synced and encrypted, but carrying no Fjord metadata. |
 | **Client** | Any software that reads or writes a repository. |
-| **Identity** | An age private key, held by a user, never stored in the repository. |
-| **Recipient** | An age public key to which files are encrypted. |
+| **Identity** | An age private key, held by a person, never stored in a repository. |
+| **Recipient** | The age public key an encrypted repository's payloads are written to. |
 
 ---
 
@@ -68,128 +76,112 @@ RECOMMENDED, MAY and OPTIONAL are to be interpreted as described in
 <root>/
 ├── fjord.json              REQUIRED
 ├── .gitattributes          REQUIRED
-├── .gitignore              RECOMMENDED
+├── .gitignore              REQUIRED if encrypted, RECOMMENDED otherwise
+├── README.md               OPTIONAL, plaintext even in an encrypted repository
 ├── .fjord/                 RESERVED
-├── <Vault>/                zero or more, at any depth (§2.3)
-│   ├── fjord.vault.json    REQUIRED
-│   ├── recipients.txt      REQUIRED if encrypted
-│   ├── .gitignore          REQUIRED if encrypted
-│   └── …                   documents and directories, nested freely
-└── …                       other files and directories, outside any vault
+└── …                       documents and directories, nested freely
 ```
 
-Files and directories outside every vault are permitted: a `README.md` at
-the root, or the configuration and layouts of a site's engine (§3.1). They
-are ordinary files of the repository. They are never Fjord Docs or vault
-files, whatever their names, and nothing in this specification applies to
-them beyond the path rules of §5.
+In an encrypted repository, every file other than `fjord.json`,
+`.gitattributes`, the root `.gitignore` and the root `README.md` MUST be a
+payload (§6.5), at any depth.
+
+In a plaintext repository whose `content` names a directory (§3.3), the files
+outside it, such as the configuration and layouts of a site's engine (§3.1),
+are ordinary files of the repository. They are never Fjord Docs, whatever
+their names, and nothing in this specification applies to them beyond the
+path rules of §5.
 
 ### 2.1 The filesystem is authoritative
 
-A directory is a vault if and only if it contains `fjord.vault.json`.
-
-`fjord.json` lists vaults as a convenience. It is **not** an index of
-documents and MUST NOT be treated as authoritative. Where the manifest and
-the filesystem disagree, the filesystem wins, and clients SHOULD repair the
-manifest.
+`fjord.json` describes a repository. It is **not** an index of documents and
+MUST NOT be treated as one. What the repository holds is what is on disk.
 
 Clients MUST tolerate files and directories they did not create. A document
-added by another editor, or arriving via `git pull`, is part of the vault
-immediately and MUST NOT be quarantined, renamed or deleted.
+added by another editor, or arriving via `git pull`, is part of the
+repository immediately and MUST NOT be quarantined, renamed or deleted. In an
+encrypted repository a file in the clear breaks §6.5: a client reports it,
+and does not move or delete it on its own.
 
 ### 2.2 Reserved paths
 
 The following are reserved and MUST NOT be used to store user documents:
 
 - `/fjord.json`
+- `/.gitattributes`, and the root `.gitignore` of an encrypted repository
 - `/.fjord/` and everything under it
-- `<vault>/fjord.vault.json`
-- the recipients file named by a vault's `encryption.recipients`
 
 `/.fjord/` is reserved for client machinery. Its layout is not specified in
-version 1. Clients MUST NOT assume anything they place there will be
+this version. Clients MUST NOT assume anything they place there will be
 understood, or preserved, by another client. Derived data — search indexes,
 caches, decrypted working copies — MUST NOT be committed.
 
-### 2.3 Vaults
+### 2.3 Vaults (version 1)
 
-A repository MAY contain any number of vaults, each independently encrypted
-or not. A vault MAY be a directory at any depth below the root: `Private/`
-beside `fjord.json`, or `src/content/` in a site whose engine reads its
-content there (§3.1). The root itself is never a vault. Two rules hold
-wherever a vault is:
-
-- **No vault inside another.** A directory that contains `fjord.vault.json`
-  MUST NOT have an ancestor directory that also contains one. Nested vaults are not permitted in version 1 (§12): what a file's
-  encryption is would otherwise depend on which manifest a client found
-  first.
-- **Never in reserved places.** A vault MUST NOT be `/.fjord/` or under it
-  (§2.2), nor under `.git/`. Neither is part of the repository's content.
-
-Discovery (§2.1) therefore looks for `fjord.vault.json` throughout the tree
-outside those two, not only at the root. The root itself is never a vault: a
-`fjord.vault.json` beside `fjord.json` is as wrong as one inside another vault. A vault's path in `fjord.json` (§3) is its
-path from the root, such as `src/content`.
-
-The directories above a vault are ordinary directories of the repository,
-outside every vault (§2), and their names are plaintext like every
-directory name (§11.2).
-
-A vault's directory name is its address. Its `name` field is its label. The
-two need not match.
+Withdrawn in version 2: the repository is the unit of encryption. Appendix A
+describes the vaults of a version 1 repository.
 
 ---
 
 ## 3. `fjord.json`
 
-Plaintext, at the repository root, UTF-8, no BOM.
+Plaintext, at the repository root, UTF-8, no BOM. The only manifest.
 
 ```json
 {
-  "fjord": 1,
+  "fjord": 2,
   "id": "01jagc4k7pqw2xn8rvty5zb3md",
-  "name": "Fjord",
-  "createdAt": "2026-10-16T09:34:00Z",
-  "generator": "fjord 0.1.0",
-  "vaults": [
-    { "path": "Public",  "id": "01jagc4k7pr9tbm3ykwx6zq2hv" },
-    { "path": "Private", "id": "01jagc4k7psd5vnz8qmt3yxb4k" }
-  ]
+  "name": "Notebook",
+  "createdAt": "2026-11-27T09:34:00Z",
+  "generator": "fjord 0.6.0",
+  "kind": "journal",
+  "encryption": {
+    "tool": "age",
+    "recipient": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+    "suffix": ".age",
+    "container": "tar",
+    "armor": false,
+    "fileNaming": "id"
+  }
 }
 ```
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `fjord` | integer | yes | Format version. `1` for this specification. |
+| `fjord` | integer | yes | Format version. `2` for this specification. |
 | `id` | ULID | yes | Identifies the repository. Immutable. |
 | `name` | string | yes | Display label. |
 | `createdAt` | RFC 3339 | yes | MUST be UTC, with `Z`. |
 | `generator` | string | no | Tool and version that created the repository. |
 | `kind` | string | no | What the repository is for. See §3.1. Absent means `"drive"`. |
 | `<kind>` | object | no | Settings for the kind, under a key named after it, such as `ssg`. See §3.1. |
-| `vaults` | array | yes | Objects with `path` (the vault's directory from the root, such as `Private` or `src/content`: relative, `/`-separated, no `..`, no leading `/`) and `id` matching that vault's own `id`. |
+| `encryption` | object or `null` | no | How the repository is encrypted. Absent and `null` mean plaintext. See §3.2. |
+| `content` | string | no | The directory the content is in. Absent means the root. See §3.3. |
+
+`fjord.json` MUST NOT contain secrets. A recipient is a public key and is not
+one. A repository's `name` is not protected by its encryption.
 
 ### 3.1 Kinds
 
 A repository's **kind** says what it is for, and therefore how a client
-presents it: as a set of vaults and folders, as a timeline of entries, as a
-website's content. This revision defines three.
+presents it: as files and folders, as a timeline of entries, as a website's
+content. This revision defines three.
 
-| Kind | Vaults | Encryption | Settings |
+| Kind | Encryption | When a client creates one | Settings |
 | --- | --- | --- | --- |
-| `drive` | Any number | Per vault, as §4 and §6 allow | None |
-| `journal` | Exactly one | As §4 and §6 allow | None |
-| `ssg` | Exactly one | None: the vault MUST be plaintext | `ssg`: `{ "engine": "astro" }` or `"jekyll"` |
+| `drive` | Optional | Plaintext, unless the user turns encryption on | None |
+| `journal` | Optional | Encrypted, unless the user chooses plaintext | None |
+| `ssg` | None: `encryption` MUST be `null` or absent | Plaintext | `ssg`: `{ "engine": "astro" }` or `"jekyll"` |
 
 ```json
 {
-  "fjord": 1,
+  "fjord": 2,
   "id": "01jagc4k7pqw2xn8rvty5zb3md",
   "name": "Notebook",
-  "createdAt": "2026-11-02T09:34:00Z",
+  "createdAt": "2026-11-27T09:34:00Z",
   "kind": "ssg",
   "ssg": { "engine": "astro" },
-  "vaults": [{ "path": "content", "id": "01jagc4k7pr9tbm3ykwx6zq2hv" }]
+  "content": "src/content"
 }
 ```
 
@@ -208,70 +200,58 @@ pages. Nothing in a file's name or content says which (§8.4). For every kind:
 - A kind MAY be changed by editing the field. Nothing else changes, and the
   repository then has to meet the new kind's rules.
 
-The vault of a `journal` or an `ssg` repository is found as every vault is,
-by its `fjord.vault.json` (§2.1). Its directory name and its depth are not
-fixed (§2.3); the one vault is the kind's content, and a client SHOULD present
-the repository as that content rather than as a list of one vault. With one
-vault, choosing its encryption is choosing the repository's.
+A journal is personal by nature. A client that creates one SHOULD encrypt it
+unless the user chooses otherwise, and SHOULD say what a plaintext journal
+means: anyone who can read the repository can read it. This is a default, not
+a rule: a plaintext journal conforms.
 
-A journal is personal by nature. A client that creates one SHOULD encrypt its
-vault unless the user asks otherwise. This is a default, not a rule: a
-plaintext journal conforms.
-
-An `ssg` repository is a static site whose engine builds it from the vault.
-The vault MAY be the folder the engine already reads its content from, such
+An `ssg` repository is a static site whose engine builds it from the content.
+`content` MAY name the folder the engine already reads its content from, such
 as `src/content` for Astro or `_posts` for Jekyll, so that an existing site
-can become a Fjord repository without moving a file. The engine's own files
-(its configuration, layouts and package files) are files outside any vault
-(§2). The vault is plaintext because a site is published: one built from
-ciphertext would need its key in the build.
+can become a Fjord repository without moving a file. A site is plaintext
+because it is published: one built from ciphertext would need its key in the
+build.
 
 A repository that breaks its kind's rules is still readable, and a client
 SHOULD say which rule it breaks rather than refuse it.
 
----
-
-## 4. `fjord.vault.json`
-
-One per vault. **Always plaintext**, including in an encrypted vault — it
-must be readable to discover how to decrypt. It MUST NOT contain secrets.
-Public keys are not secrets; a vault's `name` is not protected.
-
-```json
-{
-  "fjord": 1,
-  "id": "01jagc4k7psd5vnz8qmt3yxb4k",
-  "name": "Private",
-  "createdAt": "2026-10-16T09:34:00Z",
-  "encryption": {
-    "tool": "age",
-    "recipients": "recipients.txt",
-    "suffix": ".age",
-    "container": "none",
-    "armor": false
-  },
-  "fileNaming": "plain"
-}
-```
+### 3.2 `encryption`
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `fjord` | integer | yes | Format version. |
-| `id` | ULID | yes | Immutable. MUST match the entry in `fjord.json`. |
-| `name` | string | yes | Display label. |
-| `createdAt` | RFC 3339 | yes | UTC. |
-| `encryption` | object or `null` | yes | `null` for a plaintext vault. |
-| `fileNaming` | string | yes | `"plain"` or `"id"`. See §7. |
-
-### 4.1 `encryption`
-
-| Field | Type | Required | Notes |
-| --- | --- | --- | --- |
-| `tool` | string | yes | MUST be `"age"` in version 1. |
-| `recipients` | string | yes | Path to the recipients file, relative to the vault. |
-| `suffix` | string | yes | Appended to the file name. MUST be `".age"` in version 1. |
+| `tool` | string | yes | MUST be `"age"`. |
+| `recipient` | string | yes | The one age X25519 recipient (`age1…`) every payload is written to. See §6.2. |
+| `suffix` | string | yes | Appended to a payload's name. MUST be `".age"`. |
 | `container` | string | yes | `"none"` or `"tar"`. See §6.4. |
 | `armor` | boolean | yes | `true` for age ASCII armor, `false` for binary. `false` RECOMMENDED. |
+| `fileNaming` | string | yes | `"plain"` or `"id"`. See §7. |
+
+An `encryption` that is neither an object nor `null` does not say whether the
+repository is encrypted. A client MUST NOT write to such a repository.
+
+### 3.3 `content`
+
+The content is the part of a repository a client presents and makes documents
+in. Without `content` it is the whole repository.
+
+A `content` value MUST be a relative path, `/`-separated, with no leading
+`/`, no backslash and no empty, `.` or `..` component; it MUST NOT be `.git`
+or `.fjord`, or under either; and it MUST name a directory of the repository.
+
+`content` says what a client shows. It never relaxes encryption: in an
+encrypted repository every file §6.5 does not name is a payload, inside the
+content or not.
+
+---
+
+## 4. `fjord.vault.json` (version 1)
+
+Withdrawn in version 2, where `fjord.json` is the only manifest. See Appendix
+A.
+
+### 4.1 `encryption` (version 1)
+
+Withdrawn in version 2. See §3.2, and Appendix A for version 1.
 
 ---
 
@@ -307,27 +287,34 @@ leading `/`, or a backslash.
 
 ### 6.1 Algorithm
 
-Encrypted vaults use the age file format,
+Encrypted repositories use the age file format,
 [`age-encryption.org/v1`](https://age-encryption.org/v1), unmodified. No
 Fjord-specific cryptography is defined, and none may be added: the guarantee
 that `age -d` suffices for recovery is load-bearing.
 
-### 6.2 Recipients
+### 6.2 The recipient
 
-The recipients file contains one age recipient per line. Blank lines and
-lines whose first non-whitespace character is `#` MUST be ignored. This is
-the format accepted by `age -R`, so the file is directly usable with the
-`age` CLI.
+An encrypted repository has **one** recipient, `encryption.recipient`: an age
+X25519 public key, written `age1…`. SSH recipients, plugin recipients and
+passphrases MUST NOT be used. The one identity that goes with it, held by the
+person the repository belongs to, opens every payload. The recipient is what
+`age -r` takes, so the repository can be written to with the `age` command
+alone.
 
-Recipients MUST be X25519 recipients (`age1…`). SSH recipients
-(`ssh-ed25519 …`, `ssh-rsa …`) MAY be used. Passphrase recipients MUST NOT
-appear: age refuses to combine a passphrase recipient with any other, and a
-passphrase-encrypted vault is a different threat model.
+A writer MUST encrypt every payload to that recipient and to no other. A
+client MUST refuse to write when the recipient is missing or malformed, or is
+one it cannot encrypt to, rather than store plaintext. It SHOULD refuse to
+write when the recipient is not the public key of the identity its user holds,
+since what it wrote could not be read back.
 
-Every encrypted file MUST be encrypted to **all** recipients listed at the
-time of writing, so any one identity can decrypt it. A vault with zero
-recipients is valid but unwritable; clients MUST refuse to write to it rather
-than storing plaintext.
+A reader MUST decrypt a payload that carries further recipients beside the
+repository's (written by another tool, or left from version 1): age opens it
+with any one of them. Such a payload is readable, but somebody else may be
+able to read it too: a writer MUST NOT produce one, and a client that checks a
+repository SHOULD warn of it. A payload written to no X25519 recipient at all
+cannot be opened by the repository's identity and does not conform. Without an
+identity it can be seen what kinds of recipient a payload has, and how many,
+though not whose they are.
 
 ### 6.3 File names
 
@@ -350,20 +337,26 @@ on disk.
 Clients MUST reject an archive containing more than one entry, a non-regular
 entry, or an entry name containing `/` or `..`.
 
-### 6.5 Plaintext must never enter an encrypted vault
+### 6.5 Plaintext must never enter an encrypted repository
 
-Clients MUST NOT write an unencrypted document into an encrypted vault, and
-MUST NOT commit one, except through a checkout (§6.6). Encrypted vaults MUST
-carry a `.gitignore` that ignores
-everything and re-permits only encrypted payloads and vault machinery:
+Clients MUST NOT write an unencrypted document into an encrypted repository,
+and MUST NOT commit one, except through a checkout (§6.6). The only files in
+the clear are `fjord.json`, `.gitattributes`, the root `.gitignore` and the
+root `README.md`, which says what the repository is to someone who opens it on
+a git host. A client MUST tell a user that the `README.md` can be read by
+anyone who can read the repository, and MUST NOT write into it on its own.
+
+An encrypted repository MUST carry, at its root, a `.gitignore` that ignores
+everything and re-permits only payloads and those files:
 
 ```gitignore
 *
 !*/
 !*.age
-!fjord.vault.json
-!recipients.txt
-!.gitignore
+!/fjord.json
+!/.gitignore
+!/.gitattributes
+!/README.md
 ```
 
 This makes the common accident — decrypting a file to edit it elsewhere and
@@ -378,106 +371,103 @@ rather than proceed.
 
 ### 6.6 Checkouts
 
-Editing an encrypted vault one document at a time is slow, and tools such as
-editors and note applications expect the files to sit where they belong. A
+Editing an encrypted repository one document at a time is slow, and tools such
+as editors and note applications expect the files to sit where they belong. A
 client MAY therefore offer a **checkout**: at the user's explicit request,
-decrypted copies of a vault's documents are written inside the vault
-directory, beside their payloads. Checkouts are optional, and no conformance
-level (§10) requires one.
+decrypted copies of the repository's documents are written beside their
+payloads. Checkouts are optional, and no conformance level (§10) requires one.
 
 A client that offers a checkout:
 
-1. MUST begin one only on an explicit request that names the vault. Reading,
-   searching, syncing and committing never create one.
-2. MUST refuse unless the vault's guard `.gitignore` (§6.5) is present and
-   correct, and MUST refuse if the vault already holds a file in the clear or
-   is already checked out.
+1. MUST begin one only on an explicit request for it. Reading, searching,
+   syncing and committing never create one.
+2. MUST refuse unless the repository's guard `.gitignore` (§6.5) is present and
+   correct, and MUST refuse if the repository already holds a file in the clear
+   other than those §6.5 names, or is already checked out.
 3. MUST decrypt every document before writing any, so that a failure leaves
-   nothing behind.
+   nothing behind. It MAY leave unwritten a document whose plaintext would
+   change what Git ignores (a `.gitignore` or `.gitattributes` below the root);
+   it MUST then say so, and leave that payload as it is.
 4. MUST record the checkout durably, in client-local state that is outside
-   version control and outside every vault, *before* writing the first
-   plaintext file. A client that finds a file in the clear in an encrypted
-   vault with no such record has found a violation of §6.5 and MUST report
-   it as one.
+   version control, *before* writing the first plaintext file. A client that
+   finds a file in the clear in an encrypted repository with no such record has
+   found a violation of §6.5 and MUST report it as one.
 5. MUST leave the encrypted payloads in place and unmodified while the
    checkout lasts.
-6. MUST NOT commit, push, sync or otherwise publish while any checkout in the
-   repository exists, including when it is acting on its own authority, and
+6. MUST NOT commit, push, sync or otherwise publish the repository while a
+   checkout of it exists, including when it is acting on its own authority, and
    MUST say why and how to end the checkout.
-7. MUST end a checkout only by re-encrypting: every changed or new document
-   to all current recipients (§6.2), and unchanged payloads left byte for
-   byte as they were. It MUST NOT delete a payload because its plaintext is
-   gone without the user's confirmation, and MUST NOT overwrite a payload
-   that has changed since the checkout began — in that case it refuses and
-   changes nothing, since neither version may be destroyed (§9.1).
+7. MUST end a checkout only by re-encrypting: every changed or new document to
+   the recipient (§6.2), and unchanged payloads left byte for byte as they were.
+   It MUST NOT delete a payload because its plaintext is gone without the user's
+   confirmation, and MUST NOT overwrite a payload that has changed since the
+   checkout began — in that case it refuses and changes nothing, since neither
+   version may be destroyed (§9.1).
 8. MUST confirm that each payload it writes decrypts to the document it was
-   made from before removing any plaintext, and then MUST remove the
-   plaintext and the record (§11.3). If any step fails, the plaintext and the
-   record remain, and the prohibition on publishing continues to apply.
-9. SHOULD tell the user that the contents are readable by anything with
-   access to the directory for as long as the checkout lasts.
+   made from before removing any plaintext, and then MUST remove the plaintext
+   and the record (§11.3). If any step fails, the plaintext and the record
+   remain, and the prohibition on publishing continues to apply.
+9. SHOULD tell the user that the contents are readable by anything with access
+   to the directory for as long as the checkout lasts.
 
 A checkout MAY also begin when a client makes an existing directory of
-plaintext files an encrypted vault, at the user's explicit request naming
-that directory. There are then no payloads yet, and rule 2's refusal of
-files in the clear does not apply; rules 4 to 9 do, from before the
-manifest is written. The client MUST tell the user, before it begins, that
-every version of those files already committed stays readable in Git's
-history (§11.4). Ending the checkout encrypts every file (rule 7) and
-removes the plaintext from version control as well as from the disk.
+plaintext files an encrypted repository, at the user's explicit request. There
+are then no payloads yet, and rule 2's refusal of files in the clear does not
+apply; rules 4 to 9 do, from before `fjord.json` says the repository is
+encrypted. The client MUST tell the user, before it begins, that every version
+of those files already committed stays readable in Git's history (§11.4).
+Ending the checkout encrypts every file (rule 7) and removes the plaintext
+from version control as well as from the disk.
 
-Other clients see a checked-out vault as a vault with files in the clear
+Other clients see a checked-out repository as one with files in the clear
 (§6.5), and report it as such. That is accurate.
 
-### 6.7 Changing a vault's encryption
+### 6.7 Changing a repository's encryption
 
-A client MAY make a plaintext vault an encrypted one, or an encrypted vault a
-plaintext one, at the user's explicit request naming the vault. The vault is
-the same vault afterwards: its `id`, its `name` and every other field of its
-manifest, known or not (§10.1), are kept.
+A client MAY make a plaintext repository an encrypted one, or an encrypted
+repository a plaintext one, at the user's explicit request. The repository is
+the same repository afterwards: its `id`, its `name` and every other field of
+`fjord.json`, known or not (§10.1), are kept.
 
-To **encrypt** a plaintext vault the client:
+To **encrypt** a plaintext repository the client:
 
-1. MUST refuse unless it has at least one recipient to encrypt to (§6.2), and
-   MUST refuse a vault of a repository whose kind forbids it (§3.1: a site's
-   content is never encrypted).
-2. MUST tell the user, before it begins, that every version of the vault's
-   files already committed stays readable in Git's history (§11.4).
-3. MUST write the vault's recipients file and its plaintext guard (§6.5), set
-   `encryption` as §4.1 describes, and set `fileNaming` to `"plain"`, and MUST
-   begin the checkout of §6.6 for adopting a directory *before* the manifest
-   says the vault is encrypted: the plaintext then in the vault is what that
-   checkout is for.
+1. MUST refuse unless it has a recipient to encrypt to (§6.2), and MUST refuse
+   a repository whose kind forbids it (§3.1: a site is never encrypted).
+2. MUST tell the user, before it begins, that every version of the files already
+   committed stays readable in Git's history (§11.4).
+3. MUST write the guard (§6.5) and begin the checkout of §6.6 for adopting a
+   directory *before* `fjord.json` says the repository is encrypted: the
+   plaintext then in the repository is what that checkout is for. It then sets
+   `encryption` as §3.2 describes, with `fileNaming` `"plain"`.
 4. MUST end that checkout as §6.6 requires (rules 7 to 9), which is what
    encrypts the files and removes the plaintext.
 
-To **decrypt** an encrypted vault the client:
+To **decrypt** an encrypted repository the client:
 
-1. MUST begin an ordinary checkout (§6.6), which decrypts every document
-   before it writes any, and MUST tell the user, before it begins, that the
-   files will be readable by anyone who can read the repository, that they stay
-   so in the history once committed, and that the encrypted copies stay there
-   too.
-2. MUST NOT remove a file in the clear. It then sets `encryption` to `null` and
-   `fileNaming` to `"plain"`, removes the payloads and, if it is the one §6.5
-   describes, the guard, removes the recipients file, and only then removes
-   the checkout's record. An interruption leaves every document readable and
-   the record in place.
+1. MUST begin an ordinary checkout (§6.6), which decrypts every document before
+   it writes any, and MUST tell the user, before it begins, that the files will
+   be readable by anyone who can read the repository, that they stay so in the
+   history once committed, and that the encrypted copies stay there too.
+2. MUST NOT remove a file in the clear. It then sets `encryption` to `null`,
+   removes the payloads and, if it is the one §6.5 describes, the guard, and
+   only then removes the checkout's record. An interruption leaves every
+   document readable and the record in place.
 
-Neither is a checkout that the user can work in: both are over when the
-command ends, and a vault that is still checked out is not one that either
+Neither is a checkout that the user can work in: both are over when the command
+ends, and a repository that is still checked out is not one that either
 accepts.
 
 ---
 
 ## 7. File naming
 
-`fileNaming` controls how a document is named on disk.
+`encryption.fileNaming` controls how a payload is named on disk. A plaintext
+repository has no such setting: its files have their own names.
 
 ### 7.1 `"plain"`
 
 The file name is the document's name: `Projects/Fjord/sync-design.md.age`.
-Browsable; other editors can navigate the vault. File and directory names
+Browsable; other editors can navigate the repository. File and directory names
 are visible to anyone who can read the repository.
 
 ### 7.2 `"id"`
@@ -489,9 +479,6 @@ plaintext; only leaf names are concealed.
 When `fileNaming` is `"id"`:
 
 - `container` MUST be `"tar"`.
-- `encryption` MUST NOT be `null`. Identifier names on a plaintext vault
-  provide no protection and destroy browsability; clients MUST reject this
-  combination.
 - The on-disk name MUST equal the document's `id`, so it never changes when
   the document is renamed. Git therefore records a rename as a modification
   in place rather than a delete and an add.
@@ -500,9 +487,11 @@ When `fileNaming` is `"id"`:
 
 ## 8. Fjord Docs
 
-A **Fjord Doc** is a `.md` file in a vault whose frontmatter contains a valid
-`id`. Every other file is a **vault file**: stored, synced and encrypted
-identically, but carrying no Fjord metadata and expected to carry none.
+A **Fjord Doc** is a `.md` file of a repository's content (§3.3) whose
+frontmatter contains a valid `id`; in an encrypted repository, it is what such a
+payload decrypts to. Every other file is a **file**: stored, synced and
+encrypted identically, but carrying no Fjord metadata and expected to carry
+none.
 
 ### 8.1 Frontmatter
 
@@ -569,8 +558,8 @@ where the YAML implementation allows; losing a comment is tolerable, losing a
 key is not. This single rule is what makes "edit it in any tool" survive more
 than one round trip.
 
-**Absent frontmatter is valid.** A `.md` file with no frontmatter is a vault
-file, not a malformed Doc. A client MAY assign an `id` and promote it to a
+**Absent frontmatter is valid.** A `.md` file with no frontmatter is a file,
+not a malformed Doc. A client MAY assign an `id` and promote it to a
 Doc when the user edits it, and MUST NOT rewrite files merely because it
 scanned them.
 
@@ -606,8 +595,6 @@ Drafts of this specification before 2026-10-17 required uppercase, and
 repositories created by Fjord 0.1.0 carry identifiers in that form. Those
 repositories do not conform to this revision.
 
----
-
 ### 8.4 One kind of Doc
 
 Every Fjord Doc is the same kind of file. A client MUST NOT infer anything
@@ -617,8 +604,10 @@ by the repository's kind (§3.1) and by the client, never by an extension.
 Drafts of this specification from 2026-10-23 to 2026-11-02 called a Doc whose
 name ends in `.fj.md` a *document* and any other a *note*. That distinction
 is withdrawn. A `.fj.md` file is a `.md` file like any other: a Fjord Doc if
-its frontmatter has a valid `id`, a vault file otherwise, and nothing in a
+its frontmatter has a valid `id`, a file otherwise, and nothing in a
 repository has to change.
+
+---
 
 ## 9. Git requirements
 
@@ -637,10 +626,10 @@ ciphertexts and write a conflicted, unusable file.
 
 Git cannot merge encrypted payloads, and clients MUST NOT ask it to.
 
-A client resolving a conflict in an encrypted vault MUST decrypt both sides
-and their merge base, merge the plaintext, and re-encrypt the result. Clients
-SHOULD use the same path for plaintext vaults, so one implementation serves
-both.
+A client resolving a conflict in an encrypted repository MUST decrypt both
+sides and their merge base, merge the plaintext, and re-encrypt the result.
+Clients SHOULD use the same path for plaintext repositories, so one
+implementation serves both.
 
 Where a merge cannot be completed automatically, a client MUST NOT discard
 either side. It MUST preserve both — for example by keeping one in place and
@@ -663,10 +652,10 @@ above its declared level.
 
 | Level | Name | Requirements |
 | --- | --- | --- |
-| **L0** | Plaintext reader | Parse `fjord.json` and `fjord.vault.json`; discover vaults from the filesystem; parse frontmatter; identify Docs and vault files. MUST NOT write. |
-| **L1** | Plaintext writer | L0, plus: assign ULIDs to new Docs; preserve unknown frontmatter keys (§8.2); obey path rules (§5); repair `fjord.json` when it disagrees with disk. |
-| **L2** | Encrypted reader | L0, plus: decrypt age payloads; handle both container modes (§6.4); resolve `fileNaming: "id"` names. |
-| **L3** | Encrypted writer | L1 + L2, plus: encrypt to all recipients (§6.2); never write plaintext into an encrypted vault (§6.5) outside a checkout (§6.6); refuse to write to a vault with no recipients; merge conflicts by decrypting (§9.1). |
+| **L0** | Plaintext reader | Parse `fjord.json`; find the content; parse frontmatter; identify Docs and files. MUST NOT write. |
+| **L1** | Plaintext writer | L0, plus: assign ULIDs to new Docs; preserve unknown frontmatter keys (§8.2) and unknown fields of `fjord.json`; obey path rules (§5). |
+| **L2** | Encrypted reader | L0, plus: decrypt age payloads, including those with further recipients (§6.2); handle both container modes (§6.4); resolve `fileNaming: "id"` names. |
+| **L3** | Encrypted writer | L1 + L2, plus: encrypt to the repository's recipient and no other (§6.2); never write plaintext into an encrypted repository (§6.5) outside a checkout (§6.6); refuse to write where it cannot encrypt; merge conflicts by decrypting (§9.1). |
 
 ### 10.1 Version handling
 
@@ -674,14 +663,20 @@ A client encountering a `fjord` value greater than the version it implements
 MUST NOT write to that repository. It MAY read, and SHOULD tell the user the
 repository was made by a newer version.
 
-Clients MUST preserve unknown fields in both manifests when rewriting them,
-for the same reason as §8.2.
+A version 1 repository is read as Appendix A describes, and a client that
+reads one SHOULD offer to migrate it (A.8). A client that implements only
+version 2 MUST NOT write to a version 1 repository other than to migrate it; a
+client that implements both writes it as version 1. No client changes a
+repository's version except by a migration the user asked for.
+
+Clients MUST preserve unknown fields in `fjord.json` when rewriting it, for
+the same reason as §8.2.
 
 ---
 
 ## 11. Security considerations
 
-### 11.1 What an encrypted vault conceals
+### 11.1 What an encrypted repository conceals
 
 Document contents, and any metadata inside them — titles, tags, Fjord state.
 
@@ -696,29 +691,33 @@ To anyone who can read the repository, including the Git host:
 - The **number of documents** and the **size of each**.
 - **Commit timestamps**, and which file changed in which commit — so the
   editing history of one specific document is observable.
-- The **recipient public keys**, and therefore the number of devices.
+- The **recipient public key**. Two repositories with the same recipient are
+  shown to belong to the same person.
+- The **root `README.md`**, and `fjord.json`'s `name`, `kind` and `content`.
 - The **commit author** name and email.
 - The **`generator`** field of `fjord.json`, if one was recorded, which names
   the tool and its exact version.
 
-Implementations MUST NOT describe an encrypted vault in terms that imply
+Implementations MUST NOT describe an encrypted repository in terms that imply
 metadata protection it does not provide.
 
-A client that chooses paths for the user in an encrypted vault SHOULD NOT
+A client that chooses paths for the user in an encrypted repository SHOULD NOT
 put in them what the encryption is meant to hide. A journal's entries, for
-instance, filed in a directory for each day (`2026-11-02/`) in an encrypted
-vault show which days have entries, since directory names are never
-encrypted; with `fileNaming` `"id"` (§7.2) the entries inside are named by
-their ids, so only the day is shown and not the time or what an entry says.
-A client MAY file them so when its owner chooses to accept that (Fjord does,
-as `YYYY-MM-DD/<id>.age`), and one that does not puts them at the vault's root.
+instance, filed in a directory for each day (`2026-11-02/`) show which days
+have entries, since directory names are never encrypted; with `fileNaming`
+`"id"` (§7.2) the entries inside are named by their ids, so only the day is
+shown and not the time or what an entry says. A client MAY file them so when
+its owner chooses to accept that (Fjord does, as `YYYY-MM-DD/<id>.age`), and
+one that does not puts them at the content's root.
 
 ### 11.3 Identities
 
 An identity MUST NOT be stored in the repository it decrypts. Clients SHOULD
 hold it in platform key storage — Keychain, Android Keystore, Windows
 Hello, or a system keyring — and MUST make it exportable, because an identity
-the user cannot extract is lock-in by another name.
+the user cannot extract is lock-in by another name. A person MAY use one
+identity for several repositories; it then opens all of them, with all their
+history.
 
 Clients SHOULD zeroise key material and decrypted plaintext in memory when
 no longer needed, and MUST remove temporary decrypted files when an external
@@ -726,13 +725,14 @@ editing session ends.
 
 ### 11.4 Revocation is not possible
 
-Removing a recipient affects only subsequent writes. Every version already
-committed remains decryptable by that key, permanently, because Git retains
+Replacing a repository's recipient, with every payload encrypted again,
+affects only what is written from then on. Every version already committed
+remains decryptable by the old identity, permanently, because Git retains
 history.
 
 Retiring a compromised key requires re-encrypting every file **and**
 rewriting history — in practice, a new repository. Clients MUST state this
-plainly when a user removes a recipient, rather than implying revocation.
+plainly when a user replaces a key, rather than implying revocation.
 
 ### 11.5 Untrusted input
 
@@ -740,21 +740,158 @@ Frontmatter, manifests, file names and tar entry names all arrive from
 outside and MUST be validated before use: paths checked against §5, tar
 archives against §6.4, YAML parsed without arbitrary object construction.
 
+### 11.6 What a service keeps of its own
+
+A service that hosts or edits repositories may protect what it stores of them,
+such as drafts, by any means of its own. That is outside this format, and MUST
+NOT be applied to anything committed: the only encryption in a repository is
+age, as above, so that `age -d` recovers every file in it. A service that has
+to read a plaintext repository to show or edit it reads it, and MUST NOT
+describe a plaintext repository as protected from it.
+
 ---
 
-## 12. Not specified in version 1
+## 12. Not specified in version 2
 
 Reserved, with no defined layout or behaviour yet:
 
 - Trash and restore, under `/.fjord/`.
-- Sharing a vault or document with another person.
-- Publishing a plaintext vault to the web.
+- Sharing a repository or document with another person. An encrypted
+  repository has one recipient, and a client MUST NOT write a second.
+- Publishing a plaintext repository to the web.
 - Non-Git storage.
-- Nested vaults: a vault inside another vault (§2.3).
-- Metadata for vault files that are not Markdown.
+- Metadata for files that are not Markdown.
 
-A later version may define these. Version 1 clients MUST ignore, and
+A later version may define these. Version 2 clients MUST ignore, and
 preserve, anything they encounter under `/.fjord/`.
+
+---
+
+## Appendix A — Version 1 repositories
+
+Version 1 divided a repository into **vaults**, each configured and encrypted
+on its own. This appendix is what a client needs to read such a repository and
+to migrate it. Where it says nothing, the body of this specification applies,
+reading "vault" for "repository". The section numbers of version 1 are given
+in brackets, since tools and their diagnostics cite them.
+
+### A.1 The repository (§3, §3.1)
+
+`fjord.json` declares `"fjord": 1` with `id`, `name`, `createdAt`,
+`generator`, `kind` and settings as in §3, and a REQUIRED `vaults` array of
+`{ "path", "id" }`: each vault's directory from the root (relative,
+`/`-separated, no `..`, no leading `/`) and that vault's own `id`. It has no
+`encryption` and no `content`. A `drive` may have any number of vaults; a
+`journal` has exactly one; an `ssg` repository has exactly one, which is
+plaintext. Files outside every vault are ordinary files of the repository,
+never Docs.
+
+### A.2 Vaults (§2.1, §2.3)
+
+A directory is a vault **if and only if** it contains `fjord.vault.json`, at
+any depth below the root but never the root itself, never inside another
+vault, and never under `.git/` or `/.fjord/`. The filesystem is
+authoritative: the `vaults` list is a convenience, and a client that finds the
+two disagreeing SHOULD repair the list. A vault's directory name is its
+address and its `name` field its label; the two need not match.
+
+### A.3 `fjord.vault.json` (§4, §4.1)
+
+Plaintext, one per vault, always readable. MUST NOT contain secrets.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `fjord` | integer | yes | Format version: `1`. |
+| `id` | ULID | yes | Immutable. MUST match the entry in `fjord.json`. |
+| `name` | string | yes | Display label. |
+| `createdAt` | RFC 3339 | yes | UTC. |
+| `encryption` | object or `null` | yes | `null` for a plaintext vault. |
+| `fileNaming` | string | yes | `"plain"` or `"id"` (§7); `"id"` only with encryption. |
+
+`encryption` has `tool` (`"age"`), `recipients` (the recipients file's path
+from the vault), `suffix` (`".age"`), `container` (§6.4) and `armor`, all
+required.
+
+### A.4 Recipients (§6.2)
+
+The recipients file holds one age recipient per line; blank lines and lines
+whose first non-whitespace character is `#` are ignored. X25519 (`age1…`) and
+SSH recipients are allowed, passphrases are not. Every file MUST be encrypted
+to **all** the recipients listed when it is written. A vault with none is valid
+but unwritable: a client MUST NOT store plaintext instead.
+
+### A.5 The guard (§6.5)
+
+Every encrypted vault MUST carry this `.gitignore`:
+
+```gitignore
+*
+!*/
+!*.age
+!fjord.vault.json
+!recipients.txt
+!.gitignore
+```
+
+The rules of §6.5 apply to each encrypted vault.
+
+### A.6 Checkouts and changing encryption (§6.6, §6.7)
+
+A checkout is of one vault, begun on an explicit request naming it, and its
+record names it. A client MUST NOT publish anything while any checkout in the
+repository exists. A checkout MAY begin when a client makes an existing
+directory an encrypted vault. A client MAY make one vault encrypted or
+plaintext as §6.7 does for a repository, writing or removing its recipients
+file as well.
+
+### A.7 What is visible (§11.2)
+
+As in §11.2, and additionally the recipient public keys of each vault, and so
+how many devices or people can read it.
+
+### A.8 Migrating to version 2
+
+A migration:
+
+- MUST be at the user's explicit request, MUST be one commit, and MUST refuse
+  while a checkout exists or while a file in an encrypted vault is in the clear.
+- MUST keep every Doc's `id`, so that references to it survive.
+- MUST NOT lose unknown fields of either manifest (§10.1). A field of a vault
+  manifest with no place of its own goes into `fjord.json`, unless a field of
+  that name is there already or has a meaning in version 2, in which case the
+  client says so.
+- MUST NOT remove anything whose content is not first written elsewhere, except
+  a vault's own files once the result no longer needs them: its manifest, its
+  recipients file, and a guard to which no rule has been added.
+- MUST confirm that each payload it re-encrypts decrypts to the same bytes
+  before the old one goes (§6.6 rule 8).
+- MUST say which keys, besides the chosen one, the vaults were written to: they
+  open nothing written from then on, and still open every version in the
+  history (§11.4).
+
+A vault that **holds no files** besides its own (its manifest, its
+`.gitignore` and its recipients file) counts for nothing: those of its files
+that are version 1's go, and its other fields move as above. When no vault
+holds files, an encrypted one among them is the repository's, so that what was
+meant to be private stays so.
+
+A repository with **one vault** that holds files is migrated in place: the
+vault's `encryption` becomes the repository's, with the recipients file
+replaced by one `recipient` and `fileNaming` moved into it; `content` names the
+vault's directory; the guard moves to the root as §6.5 writes it; and the vault
+manifest and recipients file go. Git keeps no empty folder, so where the vault
+holds nothing, an encrypted repository names no `content` and a plaintext one
+keeps an empty `.gitkeep` there. Payloads written to several recipients, or to
+a recipient other than the one chosen, are encrypted again to it. A guard to
+which a person added rules is not removed: the migration is refused until what
+they say is kept elsewhere. A site whose vault is encrypted is not migrated
+(§3.1).
+
+A repository with **several vaults** that hold files, or whose encrypted vault
+has files outside it that version 2 would not allow in the clear, is not
+migrated in place. A client says which vaults would become which repositories,
+and makes them only on explicit confirmation, each with its vault's files at
+their paths from the vault, leaving the original and its history as they are.
 
 ---
 

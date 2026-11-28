@@ -24,8 +24,8 @@
 //! [`FileKind::Doc`] (any `.md`; there is one kind of Doc, spec §8.4), and a client reads it, lazily,
 //! to find out whether it is one.
 
-use crate::manifest::{self, EncryptionField, Manifest};
-use crate::{RESERVED_DIRECTORY, VAULT_MANIFEST};
+use crate::manifest::{self, ContentField, EncryptionField, Manifest};
+use crate::{REPOSITORY_MANIFEST, RESERVED_DIRECTORY, VAULT_MANIFEST};
 use std::collections::BTreeMap;
 
 /// One file in a listing: a repository-relative path with forward slashes, and its size in bytes.
@@ -40,7 +40,7 @@ pub struct ListedFile {
 
 /// Whether a path is invisible to the format: anything inside `.git`, and anything under the root
 /// `.fjord/`, which §2.2 reserves for client machinery to be ignored and preserved (§12).
-fn ignored(path: &str) -> bool {
+pub(crate) fn ignored(path: &str) -> bool {
     let mut parts = path.split('/');
     if parts.next() == Some(RESERVED_DIRECTORY) && path.contains('/') {
         return true;
@@ -183,22 +183,23 @@ impl VaultSettings {
     }
 }
 
-/// What a file in a vault is, by its name. Machinery is not listed: it is not content.
+/// What a content file is, by its name: of a version 2 repository, or of a version 1 vault. Machinery is not listed: it is not
+/// content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
-    /// An encrypted payload: a file in an encrypted vault that ends in the suffix. §6.3.
+    /// An encrypted payload: a file in an encrypted repository (or vault) that ends in the suffix. §6.3.
     Payload,
-    /// A file in an encrypted vault that is **not** a payload: plaintext where plaintext must never
+    /// A file in an encrypted repository (or vault) that is **not** a payload: plaintext where plaintext must never
     /// be (invariant 1). Reported as [`crate::diagnostics::Code::PlaintextInEncryptedVault`].
     Stray,
-    /// A file in a plaintext vault that ends in the encryption suffix. Reported as
+    /// A file in a plaintext repository (or vault) that ends in the encryption suffix. Reported as
     /// [`crate::diagnostics::Code::EncryptedFileInPlaintextVault`].
     MisplacedPayload,
-    /// A `.md` file in a plaintext vault: a **Doc**, if its frontmatter has a valid `id` (whether it
+    /// A `.md` file of plaintext content: a **Doc**, if its frontmatter has a valid `id` (whether it
     /// does is for its contents to say, §8). There is one kind of Doc, and its name says nothing more
     /// about it. §8.4.
     Doc,
-    /// Any other file in a plaintext vault.
+    /// Any other plaintext content.
     Other,
 }
 
@@ -219,6 +220,99 @@ pub fn classify(relative: &str, settings: &VaultSettings) -> Option<FileKind> {
         (false, false) if relative.ends_with(".md") => FileKind::Doc,
         (false, false) => FileKind::Other,
     })
+}
+
+// --- Version 2 repositories -----------------------------------------------
+
+/// The format's own files at the root of a version 2 repository, plaintext whatever its encryption. §2.2, §6.5.
+pub const REPOSITORY_MACHINERY: &[&str] = &[REPOSITORY_MANIFEST, ".gitattributes", ".gitignore"];
+
+/// Plaintext even in an encrypted repository, and no part of its content. §6.5.
+pub const ROOT_README: &str = "README.md";
+
+/// What a version 2 repository's `fjord.json` says that decides what its files are. §3.2, §3.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySettings {
+    /// `Some(true)` encrypted, `Some(false)` plaintext, and `None` when `encryption` is present and is neither an object
+    /// nor `null`: whether the files are encrypted cannot be told, so none is classified.
+    pub encrypted: Option<bool>,
+    /// The suffix of a payload. §6.3. `.age` when the manifest omits it.
+    pub suffix: String,
+    /// Whether files are named by their ids. §7.
+    pub id_naming: bool,
+    /// The content directory from the root, `""` for the root itself, and `None` when `content` is present and unusable
+    /// ([`usable_content`]): then nothing of a plaintext repository is known to be content. §3.3.
+    pub content: Option<String>,
+}
+
+impl RepositorySettings {
+    pub fn from_manifest(manifest: &Manifest) -> Self {
+        let (encrypted, encryption) = match manifest.encryption() {
+            EncryptionField::Absent | EncryptionField::Null => (Some(false), None),
+            EncryptionField::Object(object) => (Some(true), Some(object)),
+            EncryptionField::NotAnObject => (None, None),
+        };
+        let text = |key: &str| encryption.and_then(|object| manifest::object_string(object, key));
+        let content = match manifest.content() {
+            ContentField::Absent => Some(String::new()),
+            ContentField::Path(path) if usable_content(path) => Some(path.to_string()),
+            ContentField::Path(_) | ContentField::NotAString => None,
+        };
+        Self {
+            encrypted,
+            suffix: text(manifest::field::SUFFIX)
+                .unwrap_or(manifest::SUFFIX_AGE)
+                .to_string(),
+            id_naming: text(manifest::field::FILE_NAMING) == Some("id"),
+            content,
+        }
+    }
+}
+
+/// Whether a `content` path can name a directory of the repository: relative, `/`-separated, with no empty, `.` or `..`
+/// component, and not git's or the reserved `.fjord/`. §3.3, §5. Whether the directory is there is not a path's to say.
+pub fn usable_content(path: &str) -> bool {
+    crate::path::check_manifest_path(path).is_none()
+        && !ignored_directory(path)
+        && path
+            .split('/')
+            .all(|component| !component.is_empty() && component != ".")
+}
+
+fn ignored_directory(path: &str) -> bool {
+    path.split('/').next() == Some(RESERVED_DIRECTORY)
+        || path.split('/').any(|component| component == ".git")
+}
+
+/// What a file of a version 2 repository is, by its repository-relative path, or `None` when it is no part of the content:
+/// the format's own files, what git or `.fjord/` hides, a root `README.md` of an encrypted repository, what is outside the
+/// content of a plaintext one, and every file when it cannot be told whether the repository is encrypted.
+///
+/// In an encrypted repository every other file, **at any depth and wherever `content` is**, has to be a payload: `content`
+/// says what the kind's content is and relaxes nothing. §6.5.
+pub fn classify_repository_file(path: &str, settings: &RepositorySettings) -> Option<FileKind> {
+    if ignored(path) || REPOSITORY_MACHINERY.contains(&path) {
+        return None;
+    }
+    let has_suffix = path.ends_with(settings.suffix.as_str());
+    match settings.encrypted? {
+        true if path == ROOT_README => None,
+        true if has_suffix => Some(FileKind::Payload),
+        true => Some(FileKind::Stray),
+        false => {
+            let content = settings.content.as_deref()?;
+            if !content.is_empty() && !(path != content && is_inside(path, content)) {
+                return None;
+            }
+            Some(if has_suffix {
+                FileKind::MisplacedPayload
+            } else if path.ends_with(".md") {
+                FileKind::Doc
+            } else {
+                FileKind::Other
+            })
+        }
+    }
 }
 
 /// The name a person knows a file by: a payload without its suffix (`notes.md.age` is `notes.md`);
@@ -629,6 +723,139 @@ mod tests {
             assert!(vault.manifest.is_err(), "{}", vault.directory);
             assert!(vault.settings.is_none());
             assert!(vault.files.is_empty());
+        }
+    }
+
+    fn repository(text: &str) -> RepositorySettings {
+        RepositorySettings::from_manifest(&Manifest::parse(text.as_bytes()).unwrap())
+    }
+
+    const V2_ENCRYPTED: &str = r#"{"fjord":2,"encryption":{"tool":"age","recipient":"age1x","suffix":".age","container":"tar","armor":false,"fileNaming":"id"}}"#;
+
+    #[test]
+    fn a_version_2_repository_is_read_from_its_manifest() {
+        let plain = repository(r#"{"fjord":2}"#);
+        assert_eq!(plain.encrypted, Some(false));
+        assert_eq!(plain.content.as_deref(), Some(""));
+        assert!(!plain.id_naming);
+        // Absent and null alike are plaintext. §3.2.
+        assert_eq!(repository(r#"{"encryption":null}"#), plain);
+
+        let sealed = repository(V2_ENCRYPTED);
+        assert_eq!(sealed.encrypted, Some(true));
+        assert_eq!(sealed.suffix, ".age");
+        assert!(sealed.id_naming);
+    }
+
+    #[test]
+    fn an_encryption_that_cannot_be_read_classifies_nothing() {
+        for text in [
+            r#"{"encryption":true}"#,
+            r#"{"encryption":"age"}"#,
+            r#"{"encryption":[]}"#,
+        ] {
+            let settings = repository(text);
+            assert_eq!(settings.encrypted, None, "{text}");
+            for path in ["a.md", "a.md.age", "src/b.txt"] {
+                assert_eq!(
+                    classify_repository_file(path, &settings),
+                    None,
+                    "{text}: {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unusable_content_is_no_content() {
+        for content in [
+            r#""..""#,
+            r#""/abs""#,
+            r#""a\\b""#,
+            r#""""#,
+            r#""a//b""#,
+            r#""a/""#,
+            r#""./a""#,
+            r#"".git""#,
+            r#""a/.git""#,
+            r#"".fjord""#,
+            r#"".fjord/cache""#,
+            "7",
+            "null",
+        ] {
+            let settings = repository(&format!(r#"{{"content":{content}}}"#));
+            assert_eq!(settings.content, None, "{content}");
+            assert_eq!(
+                classify_repository_file("a.md", &settings),
+                None,
+                "{content}"
+            );
+        }
+        for content in ["src/content", "_posts", "entries", "a.fjord"] {
+            assert!(usable_content(content), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_plaintext_repositorys_content_is_what_is_inside_its_content_directory() {
+        let all = repository(r#"{"fjord":2}"#);
+        let of = |path: &str, s: &RepositorySettings| classify_repository_file(path, s);
+        assert_eq!(of("notes/a.md", &all), Some(FileKind::Doc));
+        assert_eq!(of("README.md", &all), Some(FileKind::Doc));
+        assert_eq!(of("a.png", &all), Some(FileKind::Other));
+        assert_eq!(of("a.md.age", &all), Some(FileKind::MisplacedPayload));
+        for machinery in [
+            "fjord.json",
+            ".gitignore",
+            ".gitattributes",
+            ".fjord/x",
+            "a/.git/b",
+        ] {
+            assert_eq!(of(machinery, &all), None, "{machinery}");
+        }
+        // A `.gitignore` below the root is a file like any other.
+        assert_eq!(of("notes/.gitignore", &all), Some(FileKind::Other));
+
+        let site = repository(r#"{"fjord":2,"content":"src/content"}"#);
+        assert_eq!(of("src/content/post.md", &site), Some(FileKind::Doc));
+        assert_eq!(
+            of("src/content/deep/er/post.md", &site),
+            Some(FileKind::Doc)
+        );
+        for outside in [
+            "src/layouts/a.md",
+            "src/content-old/a.md",
+            "src/content",
+            "README.md",
+            "x.age",
+        ] {
+            assert_eq!(of(outside, &site), None, "{outside}");
+        }
+    }
+
+    #[test]
+    fn everything_in_an_encrypted_repository_is_a_payload_or_a_stray() {
+        // `content` relaxes nothing. §6.5.
+        let sealed = repository(
+            r#"{"content":"entries","encryption":{"tool":"age","recipient":"age1x","suffix":".age","container":"none","armor":false,"fileNaming":"plain"}}"#,
+        );
+        let of = |path: &str| classify_repository_file(path, &sealed);
+        assert_eq!(of("entries/a.md.age"), Some(FileKind::Payload));
+        assert_eq!(of("elsewhere/a.md.age"), Some(FileKind::Payload));
+        assert_eq!(of("entries/a.md"), Some(FileKind::Stray));
+        assert_eq!(of("elsewhere/a.md"), Some(FileKind::Stray));
+        // Only the root's own README, the manifest and git's two files are plaintext.
+        assert_eq!(of("README.md"), None);
+        assert_eq!(of("fjord.json"), None);
+        assert_eq!(of(".gitignore"), None);
+        assert_eq!(of(".gitattributes"), None);
+        for stray in [
+            "entries/README.md",
+            "entries/.gitignore",
+            "readme.md",
+            "fjord.vault.json",
+        ] {
+            assert_eq!(of(stray), Some(FileKind::Stray), "{stray}");
         }
     }
 

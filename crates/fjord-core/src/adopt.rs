@@ -19,6 +19,8 @@
 //!   caller must then begin a checkout (spec §6.6) before it writes anything: the files are in the clear
 //!   until `fjord encrypt <vault>` ends it, and git's history keeps every version already committed.
 
+pub mod v2;
+
 use crate::manifest::{field, Kind};
 use crate::path::{check_component, to_nfc};
 use crate::scaffold::{

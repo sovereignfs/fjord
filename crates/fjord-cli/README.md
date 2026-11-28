@@ -68,14 +68,14 @@ which you can, and which is the whole point of the format.
 ## Quick start
 
 ```bash
-fjord init my-documents
+fjord init my-documents --encrypt   # makes your identity if you have none, outside the repository
 cd my-documents
-fjord key new                    # an identity, kept outside the repository
-fjord key add <public-key> --vault Private
-fjord new Private/Inbox/first.md
+fjord new Inbox/first               # an encrypted document, opened in your editor
 git remote add origin git@github.com:you/Fjord.git
-fjord sync                       # commits, pushes, and sets up tracking
+fjord sync                          # commits, pushes, and sets up tracking
 ```
+
+Leave `--encrypt` out for a plaintext drive.
 
 ## Commands at a glance
 
@@ -88,11 +88,11 @@ Each command has its own section below. Every command takes the options listed u
 | `fjord status` | Repository health and sync state. |
 | `fjord new` | Creates a document with valid frontmatter. In a journal or a site, with no path, it writes today's entry or a new post where the kind files it. |
 | `fjord open` | Decrypts a document, opens your editor, and re-encrypts only if it changed. |
-| `fjord ls` | Lists documents and vault files. |
-| `fjord grep` | Searches document contents, encrypted vaults included. |
-| `fjord encrypt` | Encrypts a file in place inside an encrypted vault, checks a decrypted vault back in, or (`--permanent`) makes a plaintext vault an encrypted one. |
-| `fjord decrypt` | Decrypts a file to stdout, decrypts a whole vault in place to edit it, or (`--permanent`) makes an encrypted vault plaintext. |
-| `fjord key` | Makes an identity, and adds, lists and removes a vault's recipients. |
+| `fjord ls` | Lists documents and other files. |
+| `fjord grep` | Searches document contents, encrypted ones included. |
+| `fjord encrypt` | Encrypts a file in place inside an encrypted repository or vault, checks a decrypted one back in (`fjord encrypt .` for a version 2 repository), or (`--permanent`) encrypts a plaintext one for good. |
+| `fjord decrypt` | Decrypts a file to stdout, decrypts a whole repository (`fjord decrypt .`) or vault in place to edit it, or (`--permanent`) makes it plaintext. |
+| `fjord key` | Makes and shows an identity; replaces a version 2 repository's key; adds, lists and removes a version 1 vault's recipients. |
 | `fjord rekey` | Re-encrypts a whole vault to its current recipients. |
 | `fjord vault` | Creates and lists vaults, plaintext or encrypted. |
 | `fjord export` | Decrypts a vault into a plain directory. |
@@ -115,110 +115,108 @@ Each command has its own section below. Every command takes the options listed u
 
 ## Commands
 
+### Version 2 repositories
+
+A repository whose `fjord.json` says `"fjord": 2` has no vaults: it is encrypted as a whole, to one key, or not at all (spec
+§2, §6). `verify`, `ls`, `grep`, `status`, `new`, `open`, `encrypt`, `decrypt`, `sync` and `key new`, `show` and `replace`
+work in it. `rekey`, `vault`, `key add`, `list` and `remove`, `export`, `import` and `verify --fix` are for version 1 and
+refuse it. `fjord init` makes version 2.
+
+Writing to an encrypted one needs your identity (`--identity`, or `~/.config/fjord/identity.txt`), holding the repository's
+recipient: what is written can then be read back, and is written to no other key. A commit Fjord makes there refuses while
+any file is in the clear, a `.gitignore` below the root among them.
+
 ### `fjord init [path]`
 
-Creates a conforming repository with a `Public` vault (plaintext) and a
-`Private` vault (encrypted), initialises git on `main`, and makes the first
-commit. It also writes a `README.md` explaining the whole format, so the
-repository is comprehensible to anyone who clones it without Fjord
-installed.
+Creates a conforming repository of format version 2: one `fjord.json`, no vaults, encrypted as a whole to one key or not
+at all. It initialises git on `main` and makes the first commit, and writes a `README.md` that says what the repository
+is, so that it is understood by anyone who clones it without Fjord.
 
-**It never writes over existing files.** The target must not exist, be
-empty, or contain nothing but a `.git` directory — so `git init && fjord
-init` works, and `fjord init` over your notes does not. To make a repository
-of a directory that already has files, use [`--adopt`](#adopting-a-directory-that-already-has-files).
+**It never writes over existing files.** The target must not exist, be empty, or contain nothing but a `.git` directory —
+so `git init && fjord init` works, and `fjord init` over your notes does not. To make a repository of a directory that
+already has files, use [`--adopt`](#adopting-a-directory-that-already-has-files).
 
-A fresh `Private` vault has **no recipients**, which spec §6.2 makes valid
-and deliberately unwritable. `fjord verify` reports `W602` until you add a
-key; that is expected, not a fault. Fix it with `fjord key new` followed by
-`fjord key add`, or with the two `age-keygen` commands the generated
-`README.md` gives.
+A drive is plaintext unless `--encrypt` is given, and starts with a `welcome.md`. A journal is encrypted unless
+`--no-encrypt` is given. A site is never encrypted.
 
 | Flag | Effect |
 | --- | --- |
 | `--name <text>` | Repository display name. Defaults to the directory name. |
-| `--no-encrypt` | Make the vault plaintext: a drive's `Private`, or a journal's (a journal is encrypted unless this is given). Refused for a site, whose content is never encrypted. |
+| `--encrypt` | Encrypt the repository to your key. Refused for a site. |
+| `--no-encrypt` | Keep it plaintext: for a journal, which is encrypted otherwise. Refused for a site. |
 | `--kind <kind>` | `drive` (the default), `journal` or `ssg`. See [Repository kinds](#repository-kinds). |
 | `--engine <engine>` | `astro` or `jekyll`, for `--kind ssg`. |
 | `--adopt` | Make a repository of a directory that already has files. See [Adopting](#adopting-a-directory-that-already-has-files). |
-| `--vault <dir>` | With `--adopt`: a directory to make a vault of, at any depth (`notes`, `src/content`). Repeat for several in a drive. |
+| `--content <dir>` | With `--adopt`: the folder that holds the content, at any depth (`src/content`). |
 | `--encrypt-existing` | With `--adopt`: encrypt a directory that already has files in it, through a checkout. |
 | `--no-git` | Skip `git init` and the first commit. |
 | `--no-input` | Never prompt; take every default. |
 | `--json` | Machine-readable summary of what was created. |
 
-`fjord.json` records `"generator": "fjord <version>"` — the version of the
-binary that ran, the same string `fjord --version` prints. It is useful for
-working out which version made a repository. Two things to know about it:
-it is written once, by `init`, and never updated, so it names the creator
-and not the last tool to touch the repository; and, like the rest of
-`fjord.json`, it is visible to anyone who can read the repository, including
-the git host, so it tells them which version you run (spec §11.2).
+**The key.** An encrypted repository is made for the first key of the identity given with `--identity <path>` (or
+`--identity -`, on stdin), else of the default identity, `~/.config/fjord/identity.txt`; if there is none, one is made
+there, readable only by you. The identity is saved before anything of the repository is written, is never put inside a
+Fjord repository (spec §11.3), and an existing one is never replaced. **Back it up: there is no recovery service**, and
+without it nothing in the repository can be read. A plaintext repository needs no identity, and ignores one.
 
-On a terminal it asks for the repository name and whether to encrypt
-`Private`, writing the prompts to stderr so `--json` on stdout stays
-parseable. Anywhere else — a pipe, a CI job, or with `--no-input` — it takes
-the defaults without asking.
+`fjord.json` records `"generator": "fjord <version>"` — the version of the binary that ran, the same string
+`fjord --version` prints. It is useful for working out which version made a repository. Two things to know about it: it
+is written once, by `init`, and never updated, so it names the creator and not the last tool to touch the repository; and,
+like the rest of `fjord.json`, it is visible to anyone who can read the repository, including the git host, so it tells
+them which version you run (spec §11.2).
+
+On a terminal it asks for the repository name and whether to encrypt, writing the prompts to stderr so `--json` on stdout
+stays parseable. Anywhere else — a pipe, a CI job, or with `--no-input` — it takes the defaults without asking.
 
 #### Repository kinds
 
-A repository's kind (spec §3.1, `"kind"` in `fjord.json`) says what it is for, and so how a client
-such as Fjord Web presents it. It changes no file's meaning: every repository can still be read as a
-drive, and `fjord verify` does not fail a kind it does not know.
+A repository's kind (spec §3.1, `"kind"` in `fjord.json`) says what it is for, and so how a client such as Fjord Web
+presents it. It changes no file's meaning: every repository can still be read as a drive, and `fjord verify` does not fail
+a kind it does not know.
 
-- **`drive`** is what `init` has always made: `Public` and `Private`. No `kind` is written.
-- **`journal`** is one vault, `journal/`, of dated entries, **encrypted unless `--no-encrypt` is
-  given**: a journal is personal (spec §3.1). The vault names its files by id inside a tar
-  container, and entries are filed in a folder for each day, whose names are not encrypted, so the days with
-  entries can be seen (spec §11.2); it has no recipients yet, so `verify` reports `W602` until a key is added. With
-  `--no-encrypt` the entry `fjord new` writes (with no path, dated now in this machine's time zone;
-  spec §8.1 keeps the local offset) is at `journal/YYYY-MM-DD/hh-mm.md`.
-- **`ssg`** is a static site: one plaintext vault, `content/`, for its posts, and the engine's own
-  project around it: `package.json`, `astro.config.mjs` and `src/` for Astro, or `_config.yml`,
-  `Gemfile` and `_layouts/` for Jekyll, set up to read their posts from `content/`. A site's content
-  is never encrypted, because a site is published. `--engine` is required; on a terminal `init`
-  asks for it.
+- **`drive`** is files and folders. No `kind` is written.
+- **`journal`** is dated entries at the root, **encrypted unless `--no-encrypt` is given**: a journal is personal (spec
+  §3.1). Encrypted, its files are named by id inside a tar container, and entries are filed in a folder for each day,
+  whose names are not encrypted, so the days with entries can be seen (spec §11.2). `fjord new` with no path writes
+  today's entry, dated now in this machine's time zone (spec §8.1 keeps the local offset), at `YYYY-MM-DD/hh-mm.md`.
+- **`ssg`** is a static site: its posts in `content/`, which `fjord.json` names as the content, and the engine's own
+  project around it: `package.json`, `astro.config.mjs` and `src/` for Astro, or `_config.yml`, `Gemfile` and `_layouts/`
+  for Jekyll, set up to read their posts from `content/`. A site is never encrypted, because a site is published.
+  `--engine` is required; on a terminal `init` asks for it.
 
-A flag for another kind (`--engine` without `--kind ssg`, `--no-encrypt` with `--kind ssg`) is refused
-rather than ignored. Exits `2`.
+A flag for another kind (`--engine` without `--kind ssg`, `--encrypt` with `--kind ssg`) is refused rather than ignored.
+Exits `2`. `--vault`, which made version 1 vaults, is refused and says what replaced it.
 
 #### Adopting a directory that already has files
 
-`fjord init --adopt [path]` turns a directory you already have into a Fjord repository (RFC 0002).
-It **writes over nothing**: it adds `fjord.json`, each vault's `fjord.vault.json`, and lines at the end
-of `.gitattributes` (spec §9's merge guard) and, where something is encrypted, `.gitignore`. It never
-moves, renames or rewrites a file, and it writes no starter note or `README.md`.
+`fjord init --adopt [path]` turns a directory you already have into a Fjord repository (RFC 0002). It **writes over
+nothing**: it adds `fjord.json` and lines at the end of `.gitattributes` (spec §9's merge guard) and, where the repository
+is encrypted, `.gitignore` (§6.5's guard). It never moves, renames or rewrites a file, and it writes no starter note or
+`README.md`.
 
-- **Which directories are vaults** is yours to say: `--vault notes`, repeated for a drive, any depth
-  (`--vault src/content`). With none named, a drive gets a new, empty `Public`, a journal uses
-  `journal/`, and a site uses the folder its engine reads its content from.
-- **A site** (`--kind ssg`) is found from its engine's files: `astro.config.*` means Astro, whose
-  content is `src/content`; `_config.yml` means Jekyll, whose posts are `_posts`. Anything else needs
-  `--engine` and `--vault`. The engine's own files and the posts are not touched, and a site's vault is
-  never encrypted.
-- **Git.** In a git repository it does not run `git init`, and its commit holds **only the files it
-  wrote**: your uncommitted work stays uncommitted. Otherwise it makes the repository and commits those
-  files only. `--no-git` skips both.
-- **A journal** adopted into a directory that is empty or new is encrypted, as a new one is. One that
-  already holds notes is yours to decide: `--no-encrypt` leaves them readable as they are, and
-  `--encrypt-existing` encrypts them. With neither, `init` exits `2` and writes nothing.
-- **`--encrypt-existing`** makes the vault encrypted over the files already in it. They are plaintext
-  until they are checked in, so it begins a **checkout** (spec §6.6) before it writes anything, and it
-  makes **no commit**: nothing can be committed until the checkout ends. Add a key (`fjord key add`),
-  then `fjord encrypt <vault>` encrypts every file, checks each reads back, and removes the plaintext.
-  **git's history keeps every version already committed**, readable by anyone who can read the
-  repository (spec §11.4); only a new repository, or rewriting history, removes them. `init` says so.
+- **The content** is the whole directory, or the folder `--content` names, at any depth (`--content src/content`).
+- **A site** (`--kind ssg`) is found from its engine's files: `astro.config.*` means Astro, whose content is
+  `src/content`; `_config.yml` means Jekyll, whose posts are `_posts`. Anything else needs `--engine` and `--content`.
+  The engine's own files and the posts are not touched, and a site is never encrypted.
+- **Git.** In a git repository it does not run `git init`, and its commit holds **only the files it wrote**: your
+  uncommitted work stays uncommitted. Otherwise it makes the repository and commits those files only. `--no-git` skips
+  both.
+- **A journal** adopted into a directory with no files is encrypted, as a new one is. One that already holds notes is yours
+  to decide: `--no-encrypt` leaves them readable as they are, and `--encrypt-existing` encrypts them. With neither, `init`
+  exits `2` and writes nothing.
+- **`--encrypt-existing`** makes the repository encrypted over the files already in it. They are plaintext until they are
+  checked in, so it begins a **checkout** (spec §6.6) before it writes anything, and makes **no commit**: nothing can be
+  committed until `fjord encrypt .` encrypts every file, checks each reads back, and removes the plaintext. **git's history
+  keeps every version already committed**, readable by anyone who can read the repository (spec §11.4); only a new
+  repository, or rewriting history, removes them. `README.md` stays readable, and nested `.gitignore` and
+  `.gitattributes` files are encrypted with the rest. It says all of this first. It is refused while changes are staged,
+  while git ignores files there, and where there is a symbolic link, an `.age` file or another git repository inside.
 
-A directory that already has a `fjord.json`, a vault inside another, a name that breaks the path rules
-and a flag for another kind are refused, writing nothing. Exits `2`.
+A directory that already has a `fjord.json`, a content folder that is not there, and a flag for another kind are refused,
+writing nothing. Exits `2`.
 
-`--identity` is **not accepted here.** Registering a recipient is
-`fjord key add`, so `init` refuses the flag rather than quietly creating a
-repository you cannot write to. Exits `2` if you pass it.
-
-If git itself fails — most often because `user.name` and `user.email` are
-unset — the repository is still created, and the error says so along with
-how to finish the commit by hand. Exits `3`.
+If git itself fails — most often because `user.name` and `user.email` are unset — the repository is still created, and the
+error says so along with how to finish the commit by hand. Exits `3`.
 
 ### `fjord verify`
 
@@ -246,7 +244,7 @@ one error.
 | --- | --- |
 | `--json` | Machine-readable output. For CI. |
 | `--fix` | Repair `fjord.json` where it disagrees with the disk — see [What `--fix` does](#what---fix-does). |
-| `--vault <name>` | Check one vault, by directory or by label. |
+| `--vault <name>` | Check one vault, by directory or by label. Version 1 repositories only. |
 | `--strict` | Treat warnings as errors. |
 
 Exits `0` when conforming, `1` when any error is found. Warnings alone do not
@@ -254,8 +252,23 @@ change the exit code unless `--strict` is given.
 
 A repository of a kind other than `drive` names it on the first line
 (`format version 1 · journal`), and `--json` reports it as `repositoryKind`, `"drive"` when
-none is declared. A journal or site without exactly one vault is `E111`, and a site whose vault is
+none is declared. In version 1, a journal or site without exactly one vault is `E111`, and a site that is
 encrypted is `E112`.
+
+#### Version 2 repositories
+
+`verify` checks a repository of **format version 2**, one `fjord.json` and no vaults (spec §2–§12), and says what it holds on its
+one line:
+
+```
+$ fjord verify
+  ✓ fjord.json          format version 2 · journal · encrypted · 2 files
+
+  0 errors, 0 warnings
+```
+
+`--json` then adds `repository` (whether it is encrypted, its file naming and content, and how many Docs and files) and an empty
+`vaults`.
 
 The `--json` shape is published API, specified by
 [`schema/verify.schema.json`](https://github.com/sovereignfs/fjord/blob/main/schema/verify.schema.json) and checked against
@@ -287,6 +300,10 @@ The three checkout flags are explained in [Working on a whole vault](#working-on
 
 Refused if the vault has no recipients: spec §6.2 requires a client to
 refuse rather than store plaintext.
+
+In a [version 2 repository](#version-2-repositories) the payload is written to the repository's one recipient, so your
+identity has to hold its key, and in a repository that names files by id the payload takes the document's id. The four files
+kept in the clear (`fjord.json`, `.gitignore`, `.gitattributes`, the root `README.md`) are not encrypted.
 
 ### `fjord decrypt <path>`
 
@@ -346,6 +363,9 @@ as `Decrypt vault <name>`. A journal is encrypted by default (spec §3.1), and d
 
 `--recipient`, `--yes` and `--commit` mean something only with `--permanent`, and are refused without it; `--permanent` is refused for
 a single file.
+
+In a [version 2 repository](#version-2-repositories) a payload is read the same way. `--out` is refused anywhere inside an
+encrypted repository, this one or another.
 
 ### Working on a whole vault
 
@@ -414,6 +434,26 @@ refuses (the files that were never written would otherwise look deleted). Run
 `fjord encrypt <vault> --discard`, then decrypt again; your payloads were
 never touched.
 
+#### A whole version 2 repository
+
+In a [version 2 repository](#version-2-repositories) the repository takes the vault's place, named `.`:
+
+```bash
+fjord decrypt .                          # check it out: every payload decrypted beside itself
+fjord encrypt .                          # check it in (--dry-run, --yes, --discard as above)
+fjord encrypt . --permanent              # make a plaintext repository an encrypted one
+fjord decrypt . --permanent              # make an encrypted one plaintext
+```
+
+The checkout keeps the same rules. A payload that decrypts to a `.gitignore` or `.gitattributes` stays encrypted, since the
+file would change what git ignores, and a checkout git would still see any decrypted file of is undone.
+
+`--permanent` encrypts to one key: your identity's, or the one `--recipient` names, which one of your identities has to hold.
+`README.md` stays readable. Nested `.gitignore` and `.gitattributes` files are encrypted with the rest and stop applying, and
+it says so first. It is refused while changes are staged, while git ignores files there (they would be committed,
+encrypted), where there is a symbolic link, an `.age` file or another git repository inside, and for a site. `--commit`,
+either way, needs a clean working tree. What was committed in the clear stays in the history.
+
 ### `fjord open <path>`
 
 Decrypts a document to a private temporary file **outside the repository**,
@@ -456,6 +496,9 @@ recipients, since the edit could not be saved.
 Shredding is best-effort on SSDs and copy-on-write filesystems; the operating
 system may retain blocks regardless.
 
+In a [version 2 repository](#version-2-repositories) the repository is the one thing that is encrypted or not. An encrypted
+file left in a plaintext one is refused: an editor saving it would destroy it.
+
 ### `fjord new [path]`
 
 Creates a Fjord Doc with valid frontmatter — a fresh ULID, `created`, and a
@@ -491,6 +534,10 @@ Paths in `open`, `encrypt`, `decrypt` and `new` may be given relative to the
 working directory or to the repository root, whichever resolves — so `-C` and
 shell completion both work.
 
+In a [version 2 repository](#version-2-repositories): a Doc goes anywhere in an encrypted repository, and inside the content
+directory of a plaintext one. An encrypted repository is written with your identity, which has to hold its key. A name
+already taken in the folder is refused, also where files are named by id; an entry made without a path takes a number.
+
 ### `fjord ls [path]`
 
 Lists Docs and vault files. At the repository root each vault is one line;
@@ -509,6 +556,9 @@ an identity they list what they can and say what they could not read.
 | `--json` | Machine-readable output. A Fjord Doc has `"kind": "doc"`; a Markdown file with no valid `id` is `"file"`. |
 | `--long` | Show size, date, and for a Fjord Doc its id and title. |
 | `-R`, `--recursive` | Recurse into subdirectories. |
+
+In a [version 2 repository](#version-2-repositories) there are no vaults: `ls` lists the repository, which in a plaintext one is
+its content directory, and in an encrypted one every file but the four kept in the clear.
 
 ### `fjord grep <pattern> [path]`
 
@@ -531,6 +581,9 @@ found in the repository" throughout this tool, and a search that found
 nothing is not a problem. Encrypted vaults your identity cannot open are
 skipped with a note on stderr, not silently.
 
+In a [version 2 repository](#version-2-repositories) the whole repository is searched. In an encrypted one only payloads are:
+a file in the clear is no document there, and `grep` names it as skipped.
+
 ### `fjord status`
 
 Repository health and sync state: vault summary, pending git changes,
@@ -544,6 +597,9 @@ file. `fjord ls --long` reads frontmatter and can tell you.
 | Flag | Effect |
 | --- | --- |
 | `--json` | Machine-readable output. |
+
+For a [version 2 repository](#version-2-repositories) the summary is one line for the repository, and `--json` carries it as
+`repository`.
 
 ### `fjord sync`
 
@@ -570,10 +626,28 @@ Local changes are committed first — that is what "sync" means — and the
 first sync after `git remote add` pushes and sets up branch tracking, so you
 never need `git push -u` by hand.
 
+**A merge is never left half done.** If a conflict cannot be resolved at all, `sync` undoes the whole merge: your files are
+as you committed them, theirs are on the remote, and nothing is pushed. And while a merge is unfinished in the repository
+(an interrupted `sync`, or one started with `git`), `sync` refuses and commits nothing: a commit then would keep one side of
+a conflict and drop the other. Finish it, or `git merge --abort`, and run `sync` again.
+
 | Flag | Effect |
 | --- | --- |
 | `--no-push` | Commit and pull, but do not push. |
 | `--message <text>` | Commit message for local changes. Defaults to "Sync local changes". |
+
+In a [version 2 repository](#version-2-repositories) a merged document is encrypted to the recipient of the **merged**
+`fjord.json`. `sync` refuses an encrypted repository whose `.gitattributes` lets git merge `.age` files, and it undoes the
+merge, committing and pushing nothing, when:
+
+- one side changed whether the repository is encrypted, or to which format version;
+- a file kept in the clear (`fjord.json`, `.gitignore`, `.gitattributes`, the root `README.md`) changed on both sides and does
+  not merge as text (theirs is kept in `.fjord/local/conflicts/`);
+- the key was replaced on one side and none of your identities holds the new one;
+- the merged repository would hold a file in the clear.
+
+Where the key was replaced on one side, what the other side wrote meanwhile is encrypted again to the new one, and `sync`
+says which files.
 
 ### When a merge cannot complete
 
@@ -596,13 +670,18 @@ The command exits `1` and **does not push**: everyone else would otherwise
 inherit a conflict only you can resolve. Read both with `fjord decrypt` or
 `fjord open`, fold them together, and delete the one you do not want.
 
-Three cases take this path rather than merging:
+Four cases take this path rather than merging:
 
 - Both sides changed the same lines.
 - The document is not text — a PDF has no lines to merge, and merging it as
-  text would corrupt it.
+  text would corrupt it. Text with a NUL byte in it counts as not text.
+- In a vault whose files are named by their ids, both sides renamed the
+  document, each differently.
 - No identity of yours decrypts it, so there is nothing to merge. The two
   ciphertexts are kept as they are.
+
+In a vault whose files are named by their ids, the copy is a payload named by its own new id, and the name inside it says
+it is the conflicting copy (`plan.conflict-8YX194D6.md`).
 
 A file deleted on one side and changed on the other keeps the changed
 version, since a deletion cannot be preserved as a file.
@@ -635,6 +714,8 @@ missing one is treated as an error.
 
 ```bash
 fjord key new                            # generate an identity
+fjord key show                           # your public key, and whether it is the repository's
+fjord key replace                        # version 2: a new key, every file encrypted to it
 fjord key add <recipient> --vault Private
 fjord key list
 fjord key remove <recipient> --vault Private
@@ -662,6 +743,19 @@ or run `fjord rekey` after adding one.
 **Removing a recipient revokes nothing.** Every version already in git
 history stays readable by that key, permanently. `fjord key remove` says so
 before it acts.
+
+#### In a version 2 repository
+
+There is one recipient and one identity, so `add`, `list` and `remove` have nothing to change and say so.
+
+`fjord key show` prints the public keys of your identity, never a secret, and marks the repository's.
+
+`fjord key replace` makes a new identity, encrypts every file to it and commits, as one commit. It asks first (`--yes` answers),
+and **it revokes nothing**: every version already committed stays readable with the old key, permanently. The new key is added at
+the top of your identity file, above the old ones, which the history still needs; it is saved before any file is rewritten. If
+the rewrite cannot finish, the repository is restored and running it again uses the same new key. It needs a git repository with
+nothing uncommitted, an identity in a file (not on stdin) outside every repository, holding the current key, and every payload
+opening with it. Give every other copy of your identity the new key, then `fjord sync`.
 
 ### `fjord rekey <vault>`
 
@@ -841,39 +935,42 @@ changes — new checks get new codes.
 | --- | --- |
 | `E101` | `fjord.json` missing |
 | `E102` | `fjord.json` is not valid JSON |
-| `E103` | Format version newer than this tool supports — read-only |
+| `E103` | Format version newer than this tool reads — read-only |
 | `E104` | Required field missing |
 | `E105` | Field is not a valid ULID |
-| `E106` | Vault listed in the manifest does not exist on disk |
-| `E108` | Vault `id` disagrees with its `fjord.vault.json` |
+| `E106` | Vault listed in the manifest does not exist on disk (version 1) |
+| `E108` | Vault `id` disagrees with its `fjord.vault.json` (version 1) |
 | `E109` | `.gitattributes` missing or lacks the `*.age -merge` guard |
 | `E110` | Field value is not valid for its type or domain |
-| `E111` | A `journal` or `ssg` repository does not have exactly one vault (spec §3.1) |
-| `E112` | The vault of an `ssg` repository is encrypted; a site's content must be plaintext (spec §3.1) |
+| `E111` | A `journal` or `ssg` repository does not have exactly one vault (version 1) |
+| `E112` | An `ssg` repository, or in version 1 its vault, is encrypted; a site's content must be plaintext (spec §3.1) |
+| `E113` | `content` does not name a directory of the repository (spec §3.3) |
 
 ### Vault — `E2xx`
 
 | Code | Meaning |
 | --- | --- |
-| `E201` | Plaintext file inside an encrypted vault |
-| `E202` | `fjord.vault.json` is not valid JSON |
+| `E201` | Plaintext file in an encrypted repository or vault |
+| `E202` | `fjord.vault.json` is not valid JSON (version 1) |
 | `E203` | `encryption.tool` is not supported |
-| `E204` | Recipients file named in the manifest is missing |
+| `E204` | Recipients file named in the manifest is missing (version 1) |
 | `E206` | Passphrase recipient present — forbidden by spec §6.2 |
-| `E207` | Nested vault — not permitted in version 1 |
-| `E208` | Encrypted vault is missing its plaintext-guard `.gitignore` |
-| `E209` | Malformed line in the recipients file |
+| `E207` | Nested vault — not permitted (version 1) |
+| `E208` | Encrypted repository or vault is missing its plaintext-guard `.gitignore` |
+| `E209` | Malformed recipient: a line of a version 1 recipients file, or an `encryption.recipient` that is not an age X25519 key |
 
 ### Encryption — `E3xx`
 
 | Code | Meaning |
 | --- | --- |
 | `E301` | age payload is corrupt or unreadable. `fjord verify` checks the header, which needs no key; the body is authenticated when the file is read |
-| `E302` | `.age` file inside a plaintext vault |
+| `E302` | `.age` file in a plaintext vault, or in a plaintext repository's content |
 | `E303` | tar container is malformed: not exactly one regular file, or the entry name contains a path. Reported when a document is read — the archive is inside the ciphertext, so `fjord verify` cannot see it without your key |
 | `E304` | `fileNaming` is `"id"` but the file name is not a valid ULID |
 | `E305` | `container` is `"none"` but `fileNaming` is `"id"` |
-| `E306` | `fileNaming` is `"id"` on a plaintext vault |
+| `E306` | `fileNaming` is `"id"` on a plaintext vault (version 1) |
+| `E307` | `encryption` is neither an object nor `null`, so whether the repository is encrypted cannot be told (spec §3.2) |
+| `E308` | A payload of a version 2 repository names no age X25519 recipient (only a passphrase, SSH or plugin one), so the repository's key cannot open it (spec §6.2) |
 
 ### Documents — `E4xx`
 
@@ -905,11 +1002,14 @@ before release, and will never be assigned.
 
 | Code | Meaning |
 | --- | --- |
-| `W601` | Vault on disk is not listed in `fjord.json` |
-| `W602` | Encrypted vault has no recipients — valid, but unwritable |
+| `W601` | Vault on disk is not listed in `fjord.json` (version 1) |
+| `W602` | Encrypted vault has no recipients — valid, but unwritable (version 1) |
 | `W604` | File exceeds 25 MB — Fjord is for documents, not media |
 | `W605` | Path exceeds 240 bytes — may fail to check out on Windows |
 | `W606` | A Doc's `date` is not an RFC 3339 date-time or full-date; tolerated, since other tools write their own forms (spec §8.1) |
+| `W607` | A payload of a version 2 repository is written to further recipients besides an X25519 one: somebody else may be able to read it (spec §6.2) |
+
+Codes marked **(version 1)** are about vaults and are only reported for a version 1 repository. The others hold for both versions.
 
 ### What `--fix` does
 
@@ -926,7 +1026,8 @@ untouched. It leaves alone a vault whose own `id` is missing, malformed or
 already listed under another path, because adding it would trade a warning
 for an error. It changes nothing else and commits nothing: `git diff
 fjord.json` shows what it did, and a second run reports `nothing to repair`.
-It refuses to write to a repository made by a newer version of Fjord.
+It refuses to write to a repository of a format version this build does not write, version 2 included, which has no
+vault list to repair.
 
 It does **not** rename or move anything to resolve a case collision, delete
 or relocate plaintext found in an encrypted vault, merge duplicate ids,
@@ -945,10 +1046,10 @@ a Doc, or edit the file to promote one.
 ### Conformance
 
 Spec §10 asks a client to declare which levels it implements. This build
-declares **L0 through L3**: it reads and writes plaintext vaults, and reads
-and writes encrypted ones. The declaration is published in
-`fjord verify --json` as `conformance`, and a repository made by a newer
-version of Fjord is read-only whatever it says.
+declares **L0 through L3**: it reads and writes plaintext repositories and
+vaults, and reads and writes encrypted ones. The declaration is published in
+`fjord verify --json` as `conformance`, and a repository of a format version
+newer than 2 is read-only whatever it says.
 
 One limit on L3: spec §6.2 lets a vault list SSH recipients and requires
 every file to be encrypted to *all* recipients. This build links no RSA
@@ -1018,7 +1119,9 @@ cannot reach.
   unparseable (`E402`) and is not rewritten: a key given twice, a YAML tag, and a whole number too large to be one
   (quote it to keep it as text). Numbers are read as the library reads them, which is slightly wider than YAML 1.2: `1_000` is the
   number 1000, as in YAML 1.1 and Obsidian, and is written back as `1000`.
-- **`fjord grep` in an encrypted vault decrypts everything** to search it.
+- **`fjord grep` in an encrypted repository or vault decrypts everything** to search it.
+- **A Fjord repository should be the root of its git repository.** In a folder of a larger one, `sync`, and `--commit` of a
+  version 2 conversion, take in changes outside the folder, and a version 2 `sync` cannot finish a merge there.
 - **Shredding temporary files is best-effort** on SSDs and copy-on-write
   filesystems.
 

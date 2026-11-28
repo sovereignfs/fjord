@@ -23,10 +23,20 @@ fn fjord(arguments: &[&str]) -> Output {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Fjord Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("FJORD_CONFIG_DIR", config())
         .env_remove("FJORD_IDENTITY")
         .env_remove("EDITOR")
         .env_remove("VISUAL");
     command.output().expect("run the fjord binary")
+}
+
+/// A configuration directory of this test process's own, so that no test reads or writes the machine's identity.
+fn config() -> PathBuf {
+    static CONFIG: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| tempfile::tempdir().expect("temporary directory"))
+        .path()
+        .join("config")
 }
 
 fn code(output: &Output) -> i32 {
@@ -74,26 +84,6 @@ fn codes(report: &Value) -> Vec<String> {
 }
 
 #[test]
-fn each_kind_is_made_and_verifies() {
-    for (arguments, kind, warnings) in [
-        (vec![], "drive", vec!["W602"]),
-        (vec!["--kind", "drive", "--no-encrypt"], "drive", vec![]),
-        // A journal is encrypted unless asked otherwise (RFC 0002), so it has no recipients yet.
-        (vec!["--kind", "journal"], "journal", vec!["W602"]),
-        (vec!["--kind", "journal", "--no-encrypt"], "journal", vec![]),
-        (vec!["--kind", "ssg", "--engine", "astro"], "ssg", vec![]),
-        (vec!["--kind", "ssg", "--engine", "jekyll"], "ssg", vec![]),
-    ] {
-        let (_temp, target) = init(&arguments);
-        let report = verify(&target);
-        assert_eq!(report["repositoryKind"], kind, "{arguments:?}");
-        assert_eq!(codes(&report), warnings, "{arguments:?}");
-        let vaults = report["vaults"].as_array().expect("vaults").len();
-        assert_eq!(vaults, if kind == "drive" { 2 } else { 1 }, "{arguments:?}");
-    }
-}
-
-#[test]
 fn a_journal_is_encrypted_unless_no_encrypt_is_given() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let target = temp.path().join("x").to_string_lossy().to_string();
@@ -108,7 +98,7 @@ fn a_journal_is_encrypted_unless_no_encrypt_is_given() {
         "--no-git",
     ]);
     assert_eq!(code(&output), 0, "{}", text(&output));
-    assert_eq!(json(&output)["vaults"][0]["encrypted"], false);
+    assert_eq!(json(&output)["encrypted"], false);
 }
 
 #[test]
@@ -127,8 +117,7 @@ fn init_reports_the_kind_in_json() {
     assert_eq!(code(&output), 0, "{}", text(&output));
     let made = json(&output);
     assert_eq!(made["kind"], "journal");
-    assert_eq!(made["vaults"][0]["path"], "journal");
-    assert_eq!(made["vaults"][0]["encrypted"], true);
+    assert_eq!(made["encrypted"], true);
 }
 
 #[test]
@@ -139,26 +128,6 @@ fn a_site_needs_an_engine_and_no_prompt_is_a_usage_error() {
     assert_eq!(code(&output), 2, "{}", text(&output));
     assert!(text(&output).contains("--engine"));
     assert!(!temp.path().join("x").exists(), "nothing is written");
-}
-
-#[test]
-fn a_flag_for_another_kind_is_refused_rather_than_ignored() {
-    for arguments in [
-        vec!["--kind", "ssg", "--engine", "astro", "--no-encrypt"],
-        vec!["--kind", "journal", "--engine", "astro"],
-        vec!["--encrypt"],
-    ] {
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let target = temp.path().join("x").to_string_lossy().to_string();
-        let mut all = vec!["--no-input", "init", target.as_str()];
-        all.extend_from_slice(&arguments);
-        let output = fjord(&all);
-        assert_eq!(code(&output), 2, "{arguments:?}: {}", text(&output));
-        assert!(
-            !temp.path().join("x").exists(),
-            "{arguments:?}: nothing is written"
-        );
-    }
 }
 
 #[test]
@@ -198,7 +167,7 @@ fn new_with_no_path_writes_a_journal_entry() {
         "2026-11-02T00:30:00+05:30",
     ]);
     assert_eq!(code(&output), 0, "{}", text(&output));
-    let entry = Path::new(&target).join("journal/2026-11-02/00-30.md");
+    let entry = Path::new(&target).join("2026-11-02/00-30.md");
     let written = std::fs::read_to_string(&entry).expect("the entry, at the writer's day");
     assert!(
         written.contains("date: \"2026-11-02T00:30:00+05:30\""),
@@ -218,9 +187,7 @@ fn new_with_no_path_writes_a_journal_entry() {
         "2026-11-02T00:30:00+05:30",
     ]);
     assert_eq!(code(&again), 0, "{}", text(&again));
-    assert!(Path::new(&target)
-        .join("journal/2026-11-02/00-30-2.md")
-        .is_file());
+    assert!(Path::new(&target).join("2026-11-02/00-30-2.md").is_file());
 
     // Dated now, with no title and no date given.
     let now = fjord(&["-C", &target, "new", "--no-edit"]);
@@ -250,7 +217,7 @@ fn a_date_that_is_not_rfc_3339_is_refused() {
         "-C",
         &target,
         "new",
-        "Public/a.md",
+        "a.md",
         "--date",
         "2026-11-02T00:30:00+05:30",
     ]);
@@ -335,6 +302,6 @@ fn a_draft_needs_a_site_and_a_path_forbids_the_generated_options() {
     let (_dir, journal) = init(&["--kind", "journal", "--no-encrypt"]);
     let output = fjord(&["-C", &journal, "new", "--no-edit", "--draft"]);
     assert_eq!(code(&output), 2, "{}", text(&output));
-    let output = fjord(&["-C", &journal, "new", "journal/a.md", "--draft"]);
+    let output = fjord(&["-C", &journal, "new", "a.md", "--draft"]);
     assert_eq!(code(&output), 2, "{}", text(&output));
 }

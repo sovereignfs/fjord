@@ -14,14 +14,20 @@
 //!   then the recipients file and the guard, and the record last. Plaintext is never removed, so an interruption
 //!   leaves the vault readable and the checkout's record in place.
 
-use crate::cli::{DecryptArgs, EncryptArgs, ExitCode, GlobalArgs};
+use crate::cli::{EncryptArgs, ExitCode, GlobalArgs};
+use crate::cmd::area::Area;
+use crate::cmd::checkout::Purpose;
 use crate::cmd::{
-    checkout, ensure_writable, find_root, load_identities, plural, usage, write_atomically, Style,
+    checkout, ensure_writable, find_root, load_identities, open_repository, plural, usage,
+    write_atomically, Style,
 };
 use crate::git::Git;
 use anyhow::{Context, Result};
+use fjord_core::manifest::Kind;
+use fjord_core::repository::Repository;
+use fjord_core::scaffold::v2::{self, GuardRemoval};
 use fjord_core::vault::Vault;
-use fjord_core::{crypto, scaffold};
+use fjord_core::{crypto, scaffold, REPOSITORY_MANIFEST, RESERVED_DIRECTORY};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -46,6 +52,11 @@ fn vault_of(root: &Path, name: &str) -> Result<std::result::Result<Vault, ExitCo
 /// usage error and never a hang.
 fn confirm(question: &[&str], yes: bool, global: &GlobalArgs) -> Result<bool> {
     if yes {
+        // What a conversion does to the history, and who can read what afterwards, has to be told (spec §6.5, §6.7),
+        // also when nobody is asked. On stderr, so that it never mixes into `--json`.
+        for line in question.iter().skip(1) {
+            eprintln!("  {line}");
+        }
         return Ok(true);
     }
     if global.no_input || !std::io::stdin().is_terminal() {
@@ -159,9 +170,9 @@ pub fn encrypt(name: &str, options: &Options<'_>, global: &GlobalArgs) -> Result
         Ok(recipients) => recipients,
         Err(code) => return Ok(code),
     };
-    // The identity is needed to prove each payload decrypts before any plaintext is removed (§6.6 (8)). Checked now, so a
-    // vault is not converted by a person who could not finish converting it.
-    load_identities(global)?;
+    // The identity is needed to prove each payload decrypts before any plaintext is removed (§6.6 (8)). Loaded now, so a
+    // vault is not converted by a person who could not finish converting it, and once, since stdin is read once.
+    let identities = load_identities(global)?;
 
     let directory = directory_of(&root, &vault);
     let manifest_path = directory.join(fjord_core::VAULT_MANIFEST);
@@ -241,7 +252,13 @@ pub fn encrypt(name: &str, options: &Options<'_>, global: &GlobalArgs) -> Result
         recipient: Vec::new(),
         commit: false,
     };
-    let code = checkout::encrypt(&root, &converted, &args, &quiet)?;
+    let code = checkout::encrypt(
+        &root,
+        &Area::vault(converted.clone()),
+        &args,
+        Some(identities),
+        &quiet,
+    )?;
     if !matches!(code, ExitCode::Ok) {
         eprintln!(
             "  the {0} vault is now an encrypted vault with its files still in the clear, and no commit will be made until they are encrypted. Finish with `fjord encrypt {0}`",
@@ -314,7 +331,7 @@ pub fn decrypt(name: &str, options: &Options<'_>, global: &GlobalArgs) -> Result
             return Ok(usage("--commit needs a git repository"));
         }
     }
-    load_identities(global)?;
+    let identities = load_identities(global)?;
 
     if !confirm(
         &[
@@ -340,14 +357,13 @@ pub fn decrypt(name: &str, options: &Options<'_>, global: &GlobalArgs) -> Result
         json: false,
         quiet: true,
     };
-    let args = DecryptArgs {
-        path: PathBuf::from(&vault.directory),
-        out: None,
-        permanent: false,
-        yes: false,
-        commit: false,
-    };
-    let code = checkout::decrypt(&root, &vault, &args, &quiet)?;
+    let code = checkout::decrypt(
+        &root,
+        &Area::vault(vault.clone()),
+        Purpose::Conversion,
+        Some(identities),
+        &quiet,
+    )?;
     if !matches!(code, ExitCode::Ok) {
         return Ok(code);
     }
@@ -450,4 +466,440 @@ fn commit(root: &Path, directory: &str, verb: &str) -> Result<String> {
             )
         })?;
     Ok(message)
+}
+
+// --- A version 2 repository --------------------------------------------------
+
+/// `fjord encrypt . --permanent`: make a plaintext repository an encrypted one (spec §6.7).
+pub fn encrypt_repository(
+    repository: &Repository,
+    options: &Options<'_>,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    let root = repository.root();
+    if repository.is_encrypted() {
+        return Ok(usage(
+            "the repository is already encrypted. `fjord key replace` changes its key, and `fjord decrypt .` decrypts it \
+             to work on",
+        ));
+    }
+    if repository.manifest().kind().declared() == Kind::Ssg {
+        return Ok(usage(
+            "a site is never encrypted: it is published (spec §3.1)",
+        ));
+    }
+    if checkout::find(root, "")?.is_some() {
+        return Ok(usage("the repository has a checkout in progress"));
+    }
+    let recipient = match recipients_for(options, global)? {
+        Ok(recipients) => match recipients.as_slice() {
+            [recipient] => recipient.clone(),
+            _ => {
+                return Ok(usage(
+                    "a repository has one recipient (spec §6.2). Name one",
+                ))
+            }
+        },
+        Err(code) => return Ok(code),
+    };
+    if let Err(error) = crypto::one_recipient(&recipient) {
+        return Ok(usage(error));
+    }
+    let identities = load_identities(global)?;
+    if !identities.holds(&recipient) {
+        return Ok(usage(format!(
+            "none of your identities has the key {recipient}, so nothing written to it could be read back"
+        )));
+    }
+
+    let git = Git::new(root);
+    let versioned = git.is_repository();
+    if options.commit && !versioned {
+        return Ok(usage("--commit needs a git repository"));
+    }
+    if options.commit && git.is_dirty()? {
+        return Ok(usage(
+            "--commit needs a clean working tree, so that its commit holds the conversion and nothing else. Commit or \
+             set aside your changes first",
+        ));
+    }
+    if versioned {
+        if git.has_staged()? {
+            return Ok(usage(
+                "changes are staged, and the next commit would record them in the clear. Commit or unstage them first",
+            ));
+        }
+        if let Some(problem) = ignored_would_be_encrypted(&git.ignored_paths()?) {
+            return Ok(usage(problem));
+        }
+    }
+    let files = match files_to_encrypt(root)? {
+        Ok(files) => files,
+        Err(problem) => return Ok(usage(problem)),
+    };
+    let rules = ignore_rules(&files);
+
+    let question = format!(
+        "Encrypt {} to {recipient}?",
+        plural(files.len(), "file", "files")
+    );
+    let mut lines = vec![
+        question.as_str(),
+        "The files are replaced by encrypted ones. Their names and folders stay readable.",
+        "Anything already committed stays in the repository's history in the clear: encrypting does not unpublish it.",
+    ];
+    if root.join("README.md").exists() {
+        lines.push("README.md stays in the clear, readable by anyone who can read the repository.");
+    }
+    let rules_said = format!(
+        "These are encrypted too, and stop having any effect: {}.",
+        named(&rules)
+    );
+    if !rules.is_empty() {
+        lines.push(&rules_said);
+    }
+    if !confirm(&lines, options.yes, global)? {
+        println!("  nothing was changed");
+        return Ok(ExitCode::Ok);
+    }
+
+    let manifest_path = root.join(REPOSITORY_MANIFEST);
+    let manifest = std::fs::read(&manifest_path).context("could not read fjord.json")?;
+    let gitignore = optional_text(&root.join(".gitignore"))?;
+    let gitattributes = optional_text(&root.join(".gitattributes"))?;
+    let plan = match v2::plan_encrypt(
+        &manifest,
+        &recipient,
+        gitignore.as_deref(),
+        gitattributes.as_deref(),
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return Ok(usage(error)),
+    };
+
+    // The guard and the checkout's record before `fjord.json` says encrypted (spec §6.7 (3)): from then on the files in
+    // the clear are what that checkout is for.
+    let written = (|| -> Result<()> {
+        for file in plan.guard.iter().chain(&plan.merge_guard) {
+            write_atomically(&root.join(&file.path), file.contents.as_bytes())
+                .with_context(|| format!("could not write {}", file.path))?;
+        }
+        checkout::begin_adopted(root, "")?;
+        write_atomically(&manifest_path, plan.manifest.as_bytes())
+            .context("could not write fjord.json")
+    })();
+    if let Err(error) = written {
+        checkout::abandon_adopted(root, "");
+        for (path, before) in [
+            (".gitignore", &gitignore),
+            (".gitattributes", &gitattributes),
+        ] {
+            let _ = match before {
+                Some(text) => write_atomically(&root.join(path), text.as_bytes()),
+                None => std::fs::remove_file(root.join(path)),
+            };
+        }
+        return Err(error);
+    }
+
+    let converted =
+        open_repository(root)?.context("the repository's new fjord.json cannot be read")?;
+    let args = EncryptArgs {
+        path: PathBuf::from("."),
+        keep: false,
+        dry_run: false,
+        yes: true,
+        discard: false,
+        permanent: false,
+        recipient: Vec::new(),
+        commit: false,
+    };
+    let code = checkout::encrypt(
+        root,
+        &Area::Repository(Box::new(converted)),
+        &args,
+        Some(identities),
+        &quietly(global),
+    )?;
+    if !matches!(code, ExitCode::Ok) {
+        eprintln!(
+            "  the repository is now an encrypted one with its files still in the clear, and no commit will be made until \
+             they are encrypted. Finish with `fjord encrypt .`"
+        );
+        return Ok(code);
+    }
+
+    if options.commit {
+        if let Some(code) = crate::cmd::guard::ensure_nothing_in_the_clear(root)? {
+            return Ok(code);
+        }
+        git.add_all()
+            .and_then(|()| git.commit("Encrypt repository"))
+            .context("the repository was encrypted, but could not be committed. Review it with `git status`")?;
+    }
+    if !global.quiet {
+        let style = Style::detect();
+        println!(
+            "  {} the repository  {}",
+            style.good("encrypted"),
+            style.dim(&plural(files.len(), "file", "files"))
+        );
+        match options.commit {
+            true => println!("  {} Encrypt repository", style.dim("committed")),
+            false => println!(
+                "  {}",
+                style.dim("nothing is committed: review it with `git status`, then commit")
+            ),
+        }
+        println!(
+            "  {}",
+            style.warning(
+                "Keep your identity file safe: without it nothing here can be read again."
+            )
+        );
+    }
+    Ok(ExitCode::Ok)
+}
+
+/// `fjord decrypt . --permanent`: make an encrypted repository a plaintext one (spec §6.7).
+pub fn decrypt_repository(
+    repository: &Repository,
+    options: &Options<'_>,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    let root = repository.root();
+    if !repository.is_encrypted() {
+        return Ok(usage(
+            "the repository is not encrypted, so its files are already readable",
+        ));
+    }
+    if checkout::find(root, "")?.is_some() {
+        return Ok(usage(
+            "the repository is checked out. `fjord encrypt .` checks it back in first, or `fjord encrypt . --discard` \
+             throws the decrypted copies away",
+        ));
+    }
+    let git = Git::new(root);
+    if options.commit && !git.is_repository() {
+        return Ok(usage("--commit needs a git repository"));
+    }
+    if options.commit && git.is_dirty()? {
+        return Ok(usage(
+            "--commit needs a clean working tree, so that its commit holds the conversion and nothing else. Commit or \
+             set aside your changes first",
+        ));
+    }
+    // Planned before anything is written, so that what cannot be converted is not decrypted either.
+    let manifest_path = root.join(REPOSITORY_MANIFEST);
+    let manifest = std::fs::read(&manifest_path).context("could not read fjord.json")?;
+    let gitignore = optional_text(&root.join(".gitignore"))?;
+    let plan = match v2::plan_decrypt(&manifest, gitignore.as_deref()) {
+        Ok(plan) => plan,
+        Err(error) => return Ok(usage(error)),
+    };
+    let identities = load_identities(global)?;
+
+    if !confirm(
+        &[
+            "Make the repository a plaintext one?",
+            "Every file becomes readable by anyone who can read the repository, and, once committed, stays readable in its history.",
+            "The encrypted copies are removed. They stay in the repository's history.",
+        ],
+        options.yes,
+        global,
+    )? {
+        println!("  nothing was changed");
+        return Ok(ExitCode::Ok);
+    }
+
+    // An ordinary checkout decrypts every document before it writes any, so a failure leaves nothing behind.
+    let code = checkout::decrypt(
+        root,
+        &Area::Repository(Box::new(repository.clone())),
+        Purpose::Conversion,
+        Some(identities),
+        &quietly(global),
+    )?;
+    if !matches!(code, ExitCode::Ok) {
+        return Ok(code);
+    }
+    let record = checkout::find(root, "")?
+        .context("the checkout was made, but its record cannot be read")?;
+
+    // Plaintext is never removed. The manifest first (from here the repository is a plaintext one), then the payloads,
+    // whose plaintext is beside them; then the guard, which would keep the plaintext out of a commit; and the record
+    // last, because the record is what says plaintext is expected.
+    write_atomically(&manifest_path, plan.manifest.as_bytes())
+        .context("could not write fjord.json")?;
+    for entry in &record.entries {
+        let payload = root.join(&entry.payload);
+        std::fs::remove_file(&payload)
+            .with_context(|| format!("could not remove {}", payload.display()))?;
+        prune_empty(root, &payload);
+    }
+    let guard = root.join(".gitignore");
+    match &plan.gitignore {
+        GuardRemoval::Delete => {
+            std::fs::remove_file(&guard).context("could not remove the plaintext guard")?
+        }
+        GuardRemoval::Rewrite(text) => {
+            write_atomically(&guard, text.as_bytes()).context("could not write .gitignore")?
+        }
+        GuardRemoval::Keep => {}
+    }
+    checkout::abandon_adopted(root, "");
+
+    if options.commit {
+        git.add_all_but_local_state()
+            .and_then(|()| git.commit("Decrypt repository"))
+            .context("the repository was decrypted, but could not be committed. Review it with `git status`")?;
+    }
+    if !global.quiet {
+        let style = Style::detect();
+        println!(
+            "  {} the repository  {}",
+            style.good("decrypted"),
+            style.dim(&format!(
+                "{} · now plaintext",
+                plural(record.entries.len(), "file", "files")
+            ))
+        );
+        if plan.still_ignored {
+            println!(
+                "  {}",
+                style.warning(".gitignore still ignores every file, so the decrypted files would not be committed. Edit it")
+            );
+        }
+        match options.commit {
+            true => println!("  {} Decrypt repository", style.dim("committed")),
+            false => println!(
+                "  {}",
+                style.dim("nothing is committed: review it with `git status`, then commit")
+            ),
+        }
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn quietly(global: &GlobalArgs) -> GlobalArgs {
+    GlobalArgs {
+        repo: global.repo.clone(),
+        identity: global.identity.clone(),
+        no_input: global.no_input,
+        json: false,
+        quiet: true,
+    }
+}
+
+fn optional_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(anyhow::Error::new(error).context(format!("could not read {}", path.display())))
+        }
+    }
+}
+
+/// The first few of `paths`, for a message.
+fn named(paths: &[String]) -> String {
+    const NAMED: usize = 8;
+    let mut said = paths
+        .iter()
+        .take(NAMED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > NAMED {
+        said.push_str(&format!(", and {} more", paths.len() - NAMED));
+    }
+    said
+}
+
+/// Why a repository holding files git ignores is not encrypted: everything in an encrypted repository is encrypted, so
+/// they would enter the history, encrypted, unasked. The client's own state, and the files a check-in removes, do not
+/// count.
+pub(crate) fn ignored_would_be_encrypted(ignored: &[String]) -> Option<String> {
+    let ignored: Vec<String> = ignored
+        .iter()
+        .filter(|path| {
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            !path.starts_with(&format!("{RESERVED_DIRECTORY}/")) && !checkout::is_noise(leaf)
+        })
+        .cloned()
+        .collect();
+    (!ignored.is_empty()).then(|| {
+        format!(
+            "git ignores {} here ({}). Everything in an encrypted repository is encrypted and committed, these too. \
+             Move or delete them, or stop ignoring them, then run this again",
+            plural(ignored.len(), "path", "paths"),
+            named(&ignored)
+        )
+    })
+}
+
+/// The ignore and attribute files below the root among `files`. Read after the guard, they could let a file back in, so
+/// they are encrypted with everything else and stop applying.
+pub(crate) fn ignore_rules(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|path| {
+            let leaf = path.rsplit('/').next().unwrap_or(path);
+            matches!(leaf, ".gitignore" | ".gitattributes")
+        })
+        .cloned()
+        .collect()
+}
+
+/// Every file encrypting the repository would encrypt: all but git's, `.fjord/` and the four spec §6.5 keeps in the
+/// clear. Or why one of them cannot be.
+pub(crate) fn files_to_encrypt(root: &Path) -> Result<std::result::Result<Vec<String>, String>> {
+    let mut files = Vec::new();
+    let mut pending = vec![String::new()];
+    while let Some(directory) = pending.pop() {
+        let at = root.join(&directory);
+        let entries =
+            std::fs::read_dir(&at).with_context(|| format!("could not read {}", at.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("could not read {}", at.display()))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if directory.is_empty() && (name == ".git" || name == RESERVED_DIRECTORY) {
+                continue;
+            }
+            if name == ".git" {
+                return Ok(Err(format!(
+                    "{directory} is a git repository of its own, which encrypting would break. Move it out first"
+                )));
+            }
+            let path = match directory.as_str() {
+                "" => name,
+                directory => format!("{directory}/{name}"),
+            };
+            let found = std::fs::symlink_metadata(entry.path())
+                .with_context(|| format!("could not read {path}"))?;
+            if found.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if fjord_core::listing::REPOSITORY_MACHINERY.contains(&path.as_str())
+                || path == fjord_core::listing::ROOT_README
+            {
+                continue;
+            }
+            if found.is_symlink() {
+                return Ok(Err(format!(
+                    "{path} is a symbolic link, which cannot be encrypted. Remove it, or replace it with the file itself"
+                )));
+            }
+            if path.ends_with(fjord_core::manifest::SUFFIX_AGE) {
+                return Ok(Err(format!(
+                    "{path} is already an age file (E301), and would be taken for one of the repository's payloads. \
+                     Decrypt it, or move it out, first"
+                )));
+            }
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(Ok(files))
 }

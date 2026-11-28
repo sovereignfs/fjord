@@ -15,13 +15,14 @@
 //! failing: the names are the greater part of the answer.
 
 use crate::cli::{ExitCode, GlobalArgs, LsArgs};
-use crate::cmd::{find_root, read_document, usage, DocumentRead, Style};
+use crate::cmd::{find_root, open_repository, read_document, usage, DocumentRead, Style};
 use anyhow::{Context, Result};
 use fjord_core::crypto::Identities;
-use fjord_core::vault::{self, Content, Vault};
+use fjord_core::store::Layout;
+use fjord_core::vault::{self, Content};
 use fjord_core::{doc, manifest};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One line of output.
 #[derive(Debug)]
@@ -72,39 +73,56 @@ pub fn run(args: &LsArgs, global: &GlobalArgs) -> Result<ExitCode> {
         None
     };
 
-    let vaults = vault::discover(&root).context("could not read the repository's vaults")?;
     let mut rows = Vec::new();
     let mut unreadable = 0usize;
+    let listing = Listing {
+        scope: &scope,
+        recursive: args.recursive,
+        detailed,
+        identities: identities.as_ref(),
+    };
 
-    for vault in &vaults {
-        // At the repository root without `-R`, a vault is one line.
-        if scope.is_empty() && !args.recursive {
-            rows.push(Row {
-                path: vault.directory.clone(),
-                kind: Kind::Vault,
-                id: None,
-                title: vault.label().map(String::from),
-                size: 0,
-                modified: None,
-                encrypted: vault.is_encrypted(),
-            });
-            continue;
+    if let Some(repository) = open_repository(&root)? {
+        // A version 2 repository is listed as the one thing it is.
+        let source = Source {
+            prefix: String::new(),
+            base: root.clone(),
+            layout: repository.layout().clone(),
+            contents: repository
+                .contents()
+                .context("could not read the repository")?,
+        };
+        listing.collect(&source, &mut rows, &mut unreadable);
+    } else {
+        for vault in vault::discover(&root).context("could not read the repository's vaults")? {
+            // At the repository root without `-R`, a vault is one line.
+            if scope.is_empty() && !args.recursive {
+                rows.push(Row {
+                    path: vault.directory.clone(),
+                    kind: Kind::Vault,
+                    id: None,
+                    title: vault.label().map(String::from),
+                    size: 0,
+                    modified: None,
+                    encrypted: vault.is_encrypted(),
+                });
+                continue;
+            }
+
+            if !scope.is_empty() && !within(&scope, &vault.directory) {
+                continue;
+            }
+
+            let source = Source {
+                prefix: format!("{}/", vault.directory),
+                base: vault.path.clone(),
+                layout: Layout::of_vault(&vault),
+                contents: vault
+                    .contents()
+                    .with_context(|| format!("could not read the {} vault", vault.directory))?,
+            };
+            listing.collect(&source, &mut rows, &mut unreadable);
         }
-
-        if !scope.is_empty() && !within(&scope, &vault.directory) {
-            continue;
-        }
-
-        collect(
-            &root,
-            vault,
-            &scope,
-            args.recursive,
-            detailed,
-            identities.as_ref(),
-            &mut rows,
-            &mut unreadable,
-        )?;
     }
 
     rows.sort_by(|a, b| a.path.cmp(&b.path));
@@ -145,110 +163,115 @@ fn within(scope: &str, path: &str) -> bool {
         || scope.starts_with(&format!("{path}/"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect(
-    root: &Path,
-    vault: &Vault,
-    scope: &str,
+/// The files one listing looks at: a vault's, or a version 2 repository's.
+struct Source {
+    /// What goes before a file's path to make it the repository's.
+    prefix: String,
+    /// The directory the files' paths are relative to.
+    base: PathBuf,
+    layout: Layout,
+    contents: Vec<Content>,
+}
+
+/// What was asked for.
+struct Listing<'a> {
+    scope: &'a str,
     recursive: bool,
     detailed: bool,
-    identities: Option<&Identities>,
-    rows: &mut Vec<Row>,
-    unreadable: &mut usize,
-) -> Result<()> {
-    let contents = vault
-        .contents()
-        .with_context(|| format!("could not read the {} vault", vault.directory))?;
+    identities: Option<&'a Identities>,
+}
 
-    // Directories are not entries in their own right, so they are derived
-    // from the paths of what they hold.
-    let mut directories: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+impl Listing<'_> {
+    fn collect(&self, source: &Source, rows: &mut Vec<Row>, unreadable: &mut usize) {
+        let scope = self.scope;
+        // Directories are not entries in their own right, so they are derived
+        // from the paths of what they hold.
+        let mut directories: BTreeMap<String, (u64, usize)> = BTreeMap::new();
 
-    for content in &contents {
-        let repository_path = format!("{}/{}", vault.directory, content.logical);
-        if !within(scope, &repository_path) {
-            continue;
-        }
-
-        let remainder = remainder(scope, &repository_path);
-        if !recursive {
-            if let Some((directory, _)) = remainder.split_once('/') {
-                // Collapse everything below into one directory row.
-                let path = if scope.is_empty() {
-                    format!("{}/{directory}", vault.directory)
-                } else {
-                    format!("{scope}/{directory}")
-                };
-                let entry = directories.entry(path).or_insert((0, 0));
-                entry.0 += content.size;
-                entry.1 += 1;
+        for content in &source.contents {
+            let repository_path = format!("{}{}", source.prefix, content.logical);
+            if !within(scope, &repository_path) {
                 continue;
             }
-        }
 
-        // A container hides the document's type as well as its name, so in
-        // `id` mode there is no extension to judge by: the only way to know
-        // whether this is a Doc is to look inside.
-        let worth_reading =
-            detailed && (content.is_markdown() || fjord_core::store::uses_container(vault));
-
-        let (id, title) = if worth_reading {
-            match inspect(root, vault, content, identities) {
-                Inspected::Read { name, frontmatter } => {
-                    let id = frontmatter
-                        .as_ref()
-                        .and_then(|frontmatter| frontmatter.doc_id().map(String::from));
-                    let title = frontmatter
-                        .as_ref()
-                        .and_then(|frontmatter| frontmatter.title().map(String::from));
-                    // The real name is worth more than the title when the
-                    // path on disk is a bare identifier.
-                    let title = match (name, title) {
-                        (Some(name), Some(title)) if title != name => {
-                            Some(format!("{name}  {title}"))
-                        }
-                        (Some(name), _) => Some(name),
-                        (None, title) => title,
+            // A file named as the scope is listed as itself.
+            if !self.recursive && repository_path != scope {
+                if let Some((directory, _)) = remainder(scope, &repository_path).split_once('/') {
+                    // Collapse everything below into one directory row.
+                    let path = if scope.is_empty() {
+                        directory.to_string()
+                    } else {
+                        format!("{scope}/{directory}")
                     };
-                    (id, title)
-                }
-                Inspected::Unreadable => {
-                    *unreadable += 1;
-                    (None, None)
+                    let entry = directories.entry(path).or_insert((0, 0));
+                    entry.0 += content.size;
+                    entry.1 += 1;
+                    continue;
                 }
             }
-        } else {
-            (None, None)
-        };
 
-        rows.push(Row {
-            path: repository_path,
-            kind: if id.is_some() {
-                Kind::Document
+            // A container hides the document's type as well as its name, so in
+            // `id` mode there is no extension to judge by: the only way to know
+            // whether this is a Doc is to look inside.
+            let worth_reading =
+                self.detailed && (content.is_markdown() || source.layout.uses_container());
+
+            let (id, title) = if worth_reading {
+                match inspect(source, content, self.identities) {
+                    Inspected::Read { name, frontmatter } => {
+                        let id = frontmatter
+                            .as_ref()
+                            .and_then(|frontmatter| frontmatter.doc_id().map(String::from));
+                        let title = frontmatter
+                            .as_ref()
+                            .and_then(|frontmatter| frontmatter.title().map(String::from));
+                        // The real name is worth more than the title when the
+                        // path on disk is a bare identifier.
+                        let title = match (name, title) {
+                            (Some(name), Some(title)) if title != name => {
+                                Some(format!("{name}  {title}"))
+                            }
+                            (Some(name), _) => Some(name),
+                            (None, title) => title,
+                        };
+                        (id, title)
+                    }
+                    Inspected::Unreadable => {
+                        *unreadable += 1;
+                        (None, None)
+                    }
+                }
             } else {
-                Kind::File
-            },
-            id,
-            title,
-            size: content.size,
-            modified: content.modified,
-            encrypted: content.is_payload,
-        });
-    }
+                (None, None)
+            };
 
-    for (path, (size, count)) in directories {
-        rows.push(Row {
-            path,
-            kind: Kind::Directory,
-            id: None,
-            title: Some(crate::cmd::plural(count, "entry", "entries")),
-            size,
-            modified: None,
-            encrypted: vault.is_encrypted(),
-        });
-    }
+            rows.push(Row {
+                path: repository_path,
+                kind: if id.is_some() {
+                    Kind::Document
+                } else {
+                    Kind::File
+                },
+                id,
+                title,
+                size: content.size,
+                modified: content.modified,
+                encrypted: content.is_payload,
+            });
+        }
 
-    Ok(())
+        for (path, (size, count)) in directories {
+            rows.push(Row {
+                path,
+                kind: Kind::Directory,
+                id: None,
+                title: Some(crate::cmd::plural(count, "entry", "entries")),
+                size,
+                modified: None,
+                encrypted: source.layout.is_encrypted(),
+            });
+        }
+    }
 }
 
 /// The part of `path` below `scope`.
@@ -279,14 +302,9 @@ enum Inspected {
     Unreadable,
 }
 
-fn inspect(
-    root: &Path,
-    vault: &Vault,
-    content: &Content,
-    identities: Option<&Identities>,
-) -> Inspected {
-    let on_disk = root.join(&vault.directory).join(&content.relative);
-    let (name, bytes) = match read_document(vault, &on_disk, identities) {
+fn inspect(source: &Source, content: &Content, identities: Option<&Identities>) -> Inspected {
+    let on_disk = source.base.join(&content.relative);
+    let (name, bytes) = match read_document(&source.layout, &on_disk, identities) {
         DocumentRead::Text { name, bytes } => (name, bytes),
         DocumentRead::NeedsIdentity | DocumentRead::Failed(_) => return Inspected::Unreadable,
     };

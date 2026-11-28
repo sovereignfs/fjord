@@ -9,6 +9,8 @@
 //! test runs the real binary against a real repository, because the thing
 //! being protected is what ends up on disk and in git.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -159,19 +161,10 @@ fn repo() -> Repo {
         config,
         recipient,
     };
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &repo.root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(code(&init), 0, "{}", err(&init));
+    common::v1::drive(&repo.root);
 
     let recipient = repo.recipient.clone();
-    repo.fjord_ok(&["key", "add", &recipient, "--vault", "Private"]);
+    common::v1::add_recipient(&repo.root, "Private", &recipient);
     repo.fjord_ok(&["new", "Private/plan.md", "--no-edit"]);
     repo.fjord_ok(&["new", "Private/Inbox/todo.md", "--no-edit"]);
     repo.fjord_ok(&["new", "Private/gone.md", "--no-edit"]);
@@ -184,15 +177,7 @@ fn repo() -> Repo {
 fn id_repo() -> Repo {
     let repo = repo();
     let recipient = repo.recipient.clone();
-    repo.fjord_ok(&[
-        "vault",
-        "add",
-        "Vault",
-        "--encrypted",
-        "--id-naming",
-        "--recipient",
-        &recipient,
-    ]);
+    common::v1::add_vault(&repo.root, "Vault", true, true, &[&recipient]);
     repo.fjord_ok(&["new", "Vault/notes.md", "--no-edit"]);
     repo.git(&["add", "-A"]);
     repo.git(&["commit", "-qm", "Add Vault"]);

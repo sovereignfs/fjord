@@ -8,12 +8,12 @@
 //! renderers share one report: a human summary, and `--json` for CI.
 
 use crate::cli::{ExitCode, GlobalArgs, VerifyArgs};
-use crate::cmd::{ensure_writable, find_root, plural, Style};
+use crate::cmd::{ensure_writable, find_root, plural, usage, Style};
 use anyhow::{Context, Result};
 use fjord_core::diagnostics::{Diagnostic, Severity};
 use fjord_core::manifest::Manifest;
 use fjord_core::repair::{self, Repair};
-use fjord_core::verify::{self, Options, Report, VaultSummary};
+use fjord_core::verify::{self, Options, Report, RepositorySummary, VaultSummary};
 use std::io::Write;
 
 pub fn run(args: &VerifyArgs, global: &GlobalArgs) -> Result<ExitCode> {
@@ -35,7 +35,12 @@ pub fn run(args: &VerifyArgs, global: &GlobalArgs) -> Result<ExitCode> {
         vault: args.vault.clone(),
     };
 
-    let report = verify::verify(&root, &options)?;
+    let report = crate::cmd::check(&root, &options)?;
+    if args.vault.is_some() && report.repository.is_some() {
+        return Ok(usage(
+            "--vault is for version 1 repositories; a version 2 repository has no vaults",
+        ));
+    }
 
     let mut out = std::io::stdout().lock();
     if global.json {
@@ -194,8 +199,9 @@ fn render_human(out: &mut impl Write, report: &Report, style: Style) -> Result<(
         writeln!(out)?;
         writeln!(
             out,
-            "  {} this repository was made by a newer version of Fjord.",
-            style.warning("read-only:")
+            "  {} {}",
+            style.warning("read-only:"),
+            crate::cmd::read_only_reason(report.version)
         )?;
         writeln!(
             out,
@@ -258,9 +264,27 @@ fn repository_headline(report: &Report, counts: Tally) -> String {
         None => "no format version declared".to_string(),
     };
     // A drive is every repository made before kinds existed, so it is not mentioned.
-    match report.repository_kind() {
+    let headline = match report.repository_kind() {
         "drive" => version,
         kind => format!("{version} · {kind}"),
+    };
+    // Version 1 says what each vault holds on a line of its own; version 2 is one repository.
+    match &report.repository {
+        Some(summary) => format!("{headline} · {}", summary_headline(summary)),
+        None => headline,
+    }
+}
+
+fn summary_headline(summary: &RepositorySummary) -> String {
+    let files = plural(summary.files, "file", "files");
+    match summary.encrypted {
+        // No doc count: `verify` never decrypts, so it cannot tell a Doc from any other file.
+        Some(true) => format!("encrypted · {files}"),
+        Some(false) => format!(
+            "plaintext · {} · {files}",
+            plural(summary.docs, "doc", "docs")
+        ),
+        None => "encryption unreadable".to_string(),
     }
 }
 
@@ -400,6 +424,20 @@ fn render_json(report: &Report, repairs: Option<&[Repair]>) -> String {
         "vaults": vaults,
         "diagnostics": diagnostics,
     });
+
+    // Version 2 only: a version 1 repository is described by its vaults, and its report is unchanged.
+    if let (Some(summary), Some(map)) = (&report.repository, document.as_object_mut()) {
+        map.insert(
+            "repository".to_string(),
+            serde_json::json!({
+                "encrypted": summary.encrypted,
+                "fileNaming": summary.file_naming,
+                "content": summary.content,
+                "docs": summary.docs,
+                "files": summary.files,
+            }),
+        );
+    }
 
     // Present only when `--fix` was asked for, so its absence means no
     // repair was attempted rather than none was needed.

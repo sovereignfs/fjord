@@ -25,6 +25,8 @@
 //!
 //! [c]: crate::diagnostics::Code::NoRecipients
 
+pub mod v2;
+
 use crate::manifest::{field, CONVENTIONAL_RECIPIENTS_FILE, SUFFIX_AGE, TOOL_AGE};
 use crate::path::{check_component, to_nfc};
 use crate::{FORMAT_VERSION, REPOSITORY_MANIFEST, VAULT_MANIFEST};
@@ -132,7 +134,7 @@ pub struct Settings {
 }
 
 /// One file to create, with its contents.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedFile {
     /// Repository-relative, with forward slashes.
     pub path: String,

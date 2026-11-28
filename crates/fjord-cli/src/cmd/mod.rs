@@ -9,6 +9,7 @@
 //! report for a human or for CI.
 
 pub mod adopt;
+pub mod area;
 pub mod bulk;
 pub mod checkout;
 pub mod convert;
@@ -16,6 +17,7 @@ pub mod crypt;
 pub mod grep;
 pub mod guard;
 pub mod init;
+pub mod key_repository;
 pub mod keys;
 pub mod list;
 pub mod new;
@@ -23,12 +25,16 @@ pub mod open;
 pub mod rekey;
 pub mod status;
 pub mod sync;
+pub mod sync_repository;
 pub mod vaults;
 pub mod verify;
 
 use crate::cli::{ExitCode, GlobalArgs};
 use anyhow::{Context, Result};
 use fjord_core::crypto;
+use fjord_core::repository::Repository;
+use fjord_core::store::{Layout, Writer};
+use fjord_core::verify as conformance;
 use owo_colors::OwoColorize;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -126,13 +132,13 @@ pub enum DocumentRead {
     Failed(String),
 }
 
-/// Read a vault file, decrypting it if it is a payload.
+/// Read a document's file, decrypting it if it is a payload.
 ///
 /// Decrypted content is returned in a [`Zeroizing`] buffer and never
 /// written anywhere: `ls` and `grep` look at documents without leaving a
 /// copy behind.
 pub fn read_document(
-    vault: &fjord_core::vault::Vault,
+    layout: &Layout,
     path: &Path,
     identities: Option<&crypto::Identities>,
 ) -> DocumentRead {
@@ -141,7 +147,7 @@ pub fn read_document(
         Err(err) => return DocumentRead::Failed(err.to_string()),
     };
 
-    match fjord_core::store::load(vault, &bytes, identities) {
+    match layout.load(&bytes, identities) {
         Ok(loaded) => DocumentRead::Text {
             name: loaded.name,
             bytes: loaded.plaintext,
@@ -157,6 +163,104 @@ pub fn read_document(
             fjord_core::diagnostics::Code::MalformedContainer.as_str()
         )),
     }
+}
+
+/// The version 2 repository at `root`, or `None` when this is a version 1 one (or not a repository at all).
+pub fn open_repository(root: &Path) -> Result<Option<Repository>> {
+    Repository::open(root).context("could not read the repository")
+}
+
+/// The repository a command that writes either version was run in.
+#[derive(Debug)]
+pub enum Writable {
+    /// Version 1, or a directory with no `fjord.json`: worked on vault by vault.
+    Vaults,
+    /// Version 2: one repository.
+    Repository(Box<Repository>),
+}
+
+/// What a command that writes **both** versions may work on, or the refusal. A command that has not moved to version 2
+/// asks [`ensure_writable`] instead.
+///
+/// Invariant 4: a version newer than 2 is never written. Nor is a repository whose `fjord.json` does not say what it is:
+/// writing it as version 1 would be a guess.
+pub fn open_for_writing(root: &Path) -> Result<std::result::Result<Writable, ExitCode>> {
+    let path = root.join(fjord_core::REPOSITORY_MANIFEST);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Ok(Writable::Vaults))
+        }
+        Err(error) => {
+            return Err(
+                anyhow::Error::new(error).context(format!("could not read {}", path.display()))
+            )
+        }
+    };
+    let version = fjord_core::manifest::Manifest::parse(&bytes)
+        .ok()
+        .and_then(|manifest| manifest.version());
+    let newest = i64::from(fjord_core::NEWEST_READABLE_VERSION);
+    Ok(match version {
+        Some(version) if version > newest => Err(refuse_version(Some(version))),
+        Some(version) if version == newest => match Repository::open(root) {
+            Ok(Some(repository)) => Ok(Writable::Repository(Box::new(repository))),
+            Ok(None) => Err(usage("fjord.json changed while it was being read. Run this again")),
+            Err(error @ fjord_core::repository::Error::EncryptionUnreadable) => Err(usage(error)),
+            Err(error) => return Err(error).context("could not read the repository"),
+        },
+        Some(_) => Ok(Writable::Vaults),
+        None => Err(usage(
+            "fjord.json does not say which format version this repository is, so nothing is written to it. \
+             `fjord verify` says what is wrong with it",
+        )),
+    })
+}
+
+/// How a version 2 repository's files are written: as they are, or sealed to its one recipient (spec §6.2).
+#[derive(Debug)]
+pub enum Sealer {
+    Clear,
+    Age(Box<Writer>),
+}
+
+impl Sealer {
+    /// For `repository`, or the refusal. An encrypted one needs one of `identities` to hold its recipient, so that what is
+    /// written can be read back.
+    pub fn of(
+        repository: &Repository,
+        identities: Option<&crypto::Identities>,
+    ) -> std::result::Result<Self, ExitCode> {
+        if !repository.is_encrypted() {
+            return Ok(Sealer::Clear);
+        }
+        let Some(identities) = identities else {
+            return Err(usage(
+                "an identity is needed to write to an encrypted repository",
+            ));
+        };
+        match Writer::new(repository.manifest(), identities) {
+            Ok(writer) => Ok(Sealer::Age(Box::new(writer))),
+            Err(error) => Err(usage(error)),
+        }
+    }
+
+    /// The bytes that go on disk for a document named `name`, which a tar container carries.
+    pub fn seal(&self, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Sealer::Clear => Ok(plaintext.to_vec()),
+            Sealer::Age(writer) => writer
+                .seal(name, plaintext)
+                .with_context(|| format!("could not encrypt {name}")),
+        }
+    }
+}
+
+fn refuse_version(version: Option<i64>) -> ExitCode {
+    usage(format!(
+        "{} Reading it is fine; writing to it is not, because it may hold things this build would silently destroy.",
+        capitalised(&read_only_reason(version))
+    ))
 }
 
 /// Refuse to write to a repository made by a newer Fjord.
@@ -177,15 +281,53 @@ pub fn ensure_writable(root: &Path) -> Result<Option<ExitCode>> {
     };
 
     match manifest.version() {
-        Some(version) if version > i64::from(fjord_core::FORMAT_VERSION) => {
-            Ok(Some(usage(format!(
-                "this repository declares Fjord format version {version}, and this build \
-                 implements {}. Reading it is fine; writing to it is not, because a newer \
-                 version may store things this build would silently destroy. Upgrade fjord.",
-                fjord_core::FORMAT_VERSION
-            ))))
+        Some(version) if version == i64::from(fjord_core::NEWEST_READABLE_VERSION) => Ok(Some(usage(
+            "this command works on a version 1 repository's vaults, and this is a version 2 repository, which has none",
+        ))),
+        Some(version) if version > i64::from(fjord_core::NEWEST_READABLE_VERSION) => {
+            Ok(Some(refuse_version(Some(version))))
         }
         _ => Ok(None),
+    }
+}
+
+/// The format version `fjord.json` at `root` declares, if it can be read.
+pub fn version_of(root: &Path) -> Option<i64> {
+    let bytes = std::fs::read(root.join(fjord_core::REPOSITORY_MANIFEST)).ok()?;
+    fjord_core::manifest::Manifest::parse(&bytes)
+        .ok()?
+        .version()
+}
+
+/// `fjord-core`'s verification, with `read_only` as this program has it: it writes version 2 too, which the library's
+/// version 1 writers do not.
+pub fn check(
+    root: &Path,
+    options: &conformance::Options,
+) -> Result<conformance::Report, conformance::Error> {
+    let mut report = conformance::verify(root, options)?;
+    report.read_only = report
+        .version
+        .is_some_and(|version| version > i64::from(fjord_core::NEWEST_READABLE_VERSION));
+    Ok(report)
+}
+
+/// Why this build may not write to a repository declaring `version`, which is newer than any it writes. Spec §10.1.
+pub fn read_only_reason(version: Option<i64>) -> String {
+    match version {
+        Some(version) => format!(
+            "this repository was made by a newer version of Fjord (format version {version}; this build writes up to {}).",
+            fjord_core::NEWEST_READABLE_VERSION
+        ),
+        None => "this repository was made by a newer version of Fjord.".to_string(),
+    }
+}
+
+fn capitalised(sentence: &str) -> String {
+    let mut characters = sentence.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().chain(characters).collect(),
+        None => String::new(),
     }
 }
 
@@ -233,7 +375,14 @@ pub fn enclosing_repository(path: &Path) -> Option<PathBuf> {
 /// manager or a keyring without ever touching the filesystem — and never
 /// through `argv`, which every process on the machine can read.
 pub fn load_identities(global: &GlobalArgs) -> Result<crypto::Identities> {
-    let (label, text) = match global.identity.as_deref() {
+    let (label, text) = load_identity_text(global)?;
+    crypto::parse_identities(&text).with_context(|| format!("{label} is not a usable identity"))
+}
+
+/// The text [`load_identities`] parses, and where it came from. For a command that has to tell one key of a file from
+/// another. An identity on stdin can be read only once.
+pub fn load_identity_text(global: &GlobalArgs) -> Result<(String, Zeroizing<String>)> {
+    Ok(match global.identity.as_deref() {
         Some(path) if path == Path::new("-") => {
             let mut text = Zeroizing::new(String::new());
             std::io::stdin()
@@ -254,9 +403,7 @@ pub fn load_identities(global: &GlobalArgs) -> Result<crypto::Identities> {
             }
             (path.display().to_string(), read_identity(&path)?)
         }
-    };
-
-    crypto::parse_identities(&text).with_context(|| format!("{label} is not a usable identity"))
+    })
 }
 
 pub(crate) fn read_identity(path: &Path) -> Result<Zeroizing<String>> {
@@ -339,22 +486,27 @@ pub fn repo_relative(root: &Path, input: &Path) -> Result<std::result::Result<St
     let canonical_root = std::fs::canonicalize(root)
         .with_context(|| format!("could not resolve {}", root.display()))?;
 
+    // A file of the same name beside the working directory, outside the repository, must not hide the repository's.
+    let mut outside = false;
     for candidate in [input.to_path_buf(), canonical_root.join(input)] {
         let absolute = match std::fs::canonicalize(&candidate) {
             Ok(absolute) => absolute,
             Err(_) => continue,
         };
-        return match absolute.strip_prefix(&canonical_root) {
-            Ok(relative) => Ok(Ok(relative.to_string_lossy().replace('\\', "/"))),
-            Err(_) => Ok(Err(format!(
-                "{} is outside the repository at {}",
-                input.display(),
-                canonical_root.display()
-            ))),
-        };
+        match absolute.strip_prefix(&canonical_root) {
+            Ok(relative) => return Ok(Ok(relative.to_string_lossy().replace('\\', "/"))),
+            Err(_) => outside = true,
+        }
     }
 
-    Ok(Err(format!("{} does not exist", input.display())))
+    Ok(Err(match outside {
+        true => format!(
+            "{} is outside the repository at {}",
+            input.display(),
+            canonical_root.display()
+        ),
+        false => format!("{} does not exist", input.display()),
+    }))
 }
 
 /// Report a problem with how the command was invoked, and the exit code
@@ -388,6 +540,21 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
+}
+
+/// Write a new file that only its owner can read: an identity.
+pub fn write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 /// Overwrite a decrypted file before removing it.

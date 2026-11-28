@@ -69,10 +69,10 @@ pub enum Command {
     /// Decrypt a document, open $EDITOR, re-encrypt on change.
     Open(OpenArgs),
 
-    /// Encrypt a file, check a decrypted vault back in, or (--permanent) make a plaintext vault an encrypted one.
+    /// Encrypt a file, check a decrypted repository or vault back in, or (--permanent) encrypt a plaintext one for good.
     Encrypt(EncryptArgs),
 
-    /// Decrypt a file to stdout, check an encrypted vault out to edit, or (--permanent) make it plaintext for good.
+    /// Decrypt a file to stdout, check an encrypted repository or vault out to edit, or (--permanent) make it plaintext.
     Decrypt(DecryptArgs),
 
     /// Create a Fjord Doc with valid frontmatter.
@@ -117,12 +117,17 @@ pub struct InitArgs {
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Make the vault plaintext: a drive's Private vault, or a journal's (a journal is encrypted unless
-    /// this is given). Not for a site, whose content is never encrypted.
+    /// Encrypt the repository, to the key of your identity (`--identity`, or the default one, made now
+    /// if there is none). A journal is encrypted without it; a drive is plaintext without it. Not for a
+    /// site, which is never encrypted.
+    #[arg(long, conflicts_with = "no_encrypt")]
+    pub encrypt: bool,
+
+    /// Keep the repository plaintext: for a journal, which is encrypted unless this is given.
     #[arg(long)]
     pub no_encrypt: bool,
 
-    /// What the repository is for (spec §3.1): a drive of vaults and folders, a journal of dated
+    /// What the repository is for (spec §3.1): a drive of files and folders, a journal of dated
     /// entries, or the content of a static site. Defaults to a drive.
     #[arg(long, value_name = "KIND", value_parser = ["drive", "journal", "ssg"])]
     pub kind: Option<String>,
@@ -133,21 +138,24 @@ pub struct InitArgs {
 
     /// Make a Fjord repository of a directory that already has files (RFC 0002).
     ///
-    /// Writes over nothing: `fjord.json`, each vault's manifest, and lines appended to `.gitattributes`
-    /// (and `.gitignore`, where something is encrypted) are all it adds. It commits only those files.
+    /// Writes over nothing: `fjord.json`, and lines appended to `.gitattributes` (and `.gitignore`, where
+    /// the repository is encrypted), are all it adds. It commits only those files.
     #[arg(long)]
     pub adopt: bool,
 
-    /// With `--adopt`: a directory to make a vault of, at any depth (`notes`, `src/content`). Repeat for
-    /// several in a drive. A journal or a site has one; a site's is found from its engine's files if
-    /// this is left out.
+    /// With `--adopt`: the folder that holds the content (`src/content`), at any depth. A site's is found
+    /// from its engine's files if this is left out; otherwise the whole directory is the content.
     #[arg(long, value_name = "DIR")]
+    pub content: Option<String>,
+
+    /// Version 1 made vaults; a version 2 repository has none.
+    #[arg(long, hide = true, value_name = "DIR")]
     pub vault: Vec<String>,
 
-    /// With `--adopt`: encrypt a directory that already has files in it. The files are in the clear
-    /// until `fjord encrypt <vault>` checks them in (spec §6.6), nothing can be committed meanwhile, and
-    /// git's history keeps every version already committed.
-    #[arg(long)]
+    /// With `--adopt`: encrypt a directory that already has files. The files are in the clear until
+    /// `fjord encrypt .` checks them in (spec §6.6), nothing can be committed meanwhile, and git's
+    /// history keeps every version already committed.
+    #[arg(long, conflicts_with = "no_encrypt")]
     pub encrypt_existing: bool,
 
     /// Skip `git init` and the first commit.
@@ -188,8 +196,9 @@ pub struct OpenArgs {
 
 #[derive(Debug, Args)]
 pub struct EncryptArgs {
-    /// File to encrypt, or a vault to check back in after `fjord decrypt
-    /// <vault>`. A file must be inside an encrypted vault.
+    /// File to encrypt, inside an encrypted repository or vault; or what to
+    /// check back in after `fjord decrypt`: `.` for a version 2 repository, a
+    /// vault's directory in version 1.
     pub path: PathBuf,
 
     /// Keep the plaintext after encrypting.
@@ -235,14 +244,15 @@ pub struct EncryptArgs {
 
 #[derive(Debug, Args)]
 pub struct DecryptArgs {
-    /// Encrypted file to read, or a vault to decrypt in place (a checkout,
-    /// spec §6.6). Ended by `fjord encrypt <vault>`.
+    /// Encrypted file to read; or what to decrypt in place (a checkout, spec
+    /// §6.6): `.` for a version 2 repository, a vault's directory in version
+    /// 1. A checkout is ended by `fjord encrypt` with the same path.
     pub path: PathBuf,
 
     /// Write the plaintext here instead of to stdout.
     ///
-    /// Refused if it would land inside an encrypted vault: decrypted
-    /// content must never be written into one.
+    /// Refused if it would land inside an encrypted repository or vault:
+    /// decrypted content must never be written into one.
     #[arg(long, short, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
@@ -332,6 +342,19 @@ pub enum KeyCommand {
         /// Where to write it. Defaults to $FJORD_CONFIG_DIR/identity.txt.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
+    },
+
+    /// Show your public key, and whether it is the repository's. Never the secret.
+    Show,
+
+    /// Replace a version 2 repository's key: a new identity, every file encrypted to it, in one commit.
+    ///
+    /// This revokes nothing. Every version already committed stays readable with the old key, permanently. The new
+    /// identity is added to your identity file, above the old one, which the history still needs.
+    Replace {
+        /// Do not ask first.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 
     /// Add a recipient to a vault.

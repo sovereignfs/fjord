@@ -42,6 +42,7 @@ pub mod journal;
 pub mod listing;
 pub mod manifest;
 pub mod merge;
+pub mod migrate;
 pub mod naming;
 pub mod path;
 pub mod scaffold;
@@ -59,17 +60,26 @@ pub mod crypto;
 #[cfg(feature = "native")]
 pub mod repair;
 #[cfg(feature = "native")]
+pub mod repository;
+#[cfg(feature = "native")]
 pub mod store;
 #[cfg(feature = "native")]
 pub mod vault;
 #[cfg(feature = "native")]
 pub mod verify;
 
-/// The format version this build implements.
+/// The format version this library's version 1 writers stamp, and the newest the WebAssembly module writes.
 ///
-/// A repository declaring a higher version is read-only: see
-/// [`diagnostics::Code::UnsupportedVersion`] and spec §10.1.
+/// The version 2 planners ([`scaffold::v2`], [`adopt::v2`]) and [`store::Writer`] stamp and write 2 on their own. The
+/// command-line tool works in version 2 repositories with them, and takes [`verify::Report::read_only`] to mean a version
+/// newer than [`NEWEST_READABLE_VERSION`]; `verify` itself sets it for any version above this one. A repository newer than a
+/// client writes is read-only to it (spec §10.1, invariant 4). This rises to 2 when `init` and the module write version 2
+/// (ROADMAP P24, P26).
 pub const FORMAT_VERSION: u32 = 1;
+
+/// The newest format version this build can **read** and check. A repository declaring more is
+/// [`diagnostics::Code::UnsupportedVersion`].
+pub const NEWEST_READABLE_VERSION: u32 = 2;
 
 /// The repository manifest, at the root. Spec §3.
 pub const REPOSITORY_MANIFEST: &str = "fjord.json";
@@ -98,7 +108,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_version_matches_the_spec() {
+    fn this_build_reads_the_version_of_the_spec_and_writes_the_one_before_it() {
+        // The spec is version 2; this library reads it, and its version 1 writers and the module write 1 (ROADMAP P24, P26).
+        assert_eq!(NEWEST_READABLE_VERSION, 2);
         assert_eq!(FORMAT_VERSION, 1);
     }
 

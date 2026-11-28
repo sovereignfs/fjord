@@ -27,21 +27,25 @@
 //! half-resolved state to everyone else is not an improvement.
 
 use crate::cli::{ExitCode, GlobalArgs, SyncArgs};
-use crate::cmd::{ensure_writable, find_root, plural, Style};
+use crate::cmd::{find_root, open_for_writing, plural, Sealer, Style, Writable};
 use crate::git::{Git, MergeOutcome};
 use anyhow::{Context, Result};
 use fjord_core::crypto::Identities;
+use fjord_core::repository::Repository;
+use fjord_core::store::{Layout, Loaded};
 use fjord_core::vault::{self, Vault};
-use fjord_core::{crypto, doc, merge, scalar};
+use fjord_core::{crypto, doc, merge, scaffold, scalar, store};
 use std::io::Write;
 use std::path::Path;
 use zeroize::Zeroizing;
 
 pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
-    if let Some(code) = ensure_writable(&root)? {
-        return Ok(code);
-    }
+    let repository = match open_for_writing(&root)? {
+        Ok(Writable::Repository(repository)) => Some(repository),
+        Ok(Writable::Vaults) => None,
+        Err(code) => return Ok(code),
+    };
 
     let git = Git::new(&root);
     if !git.is_repository() {
@@ -50,6 +54,28 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
              `fjord init` creates one",
             root.display()
         );
+    }
+
+    // A merge left unfinished, by a sync that was interrupted or by hand. A commit made now would record whatever is on
+    // disk for a conflicted file, which is one side of it, and drop the other. Invariant 5.
+    if git.merge_in_progress() || !git.unmerged_paths()?.is_empty() {
+        return Ok(crate::cmd::usage(
+            "a merge is unfinished here, so a commit now could keep one side of a conflict and drop the other. Finish it \
+             (`git status` shows what is left), or undo it with `git merge --abort`, then run `fjord sync` again. Nothing \
+             was changed",
+        ));
+    }
+
+    // §9: without this, git merges two armoured payloads as text and writes one that opens to nothing.
+    if repository.as_deref().is_some_and(Repository::is_encrypted) {
+        let attributes = std::fs::read_to_string(root.join(".gitattributes")).ok();
+        if scaffold::merge_guard_added(attributes.as_deref()).is_some() {
+            return Ok(crate::cmd::usage(format!(
+                ".gitattributes does not keep git from merging encrypted files. Add the line `{}` to it, then run \
+                 `fjord sync` again. Nothing was changed",
+                scaffold::MERGE_GUARD
+            )));
+        }
     }
 
     // Before anything is staged: `sync` commits the whole working tree, and
@@ -102,33 +128,45 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
             return finish_without_pulling(&git, &tracking, args, global, &style);
         }
 
-        match git.merge_no_commit(upstream)? {
-            MergeOutcome::UpToDate => {}
-            MergeOutcome::Clean => {
-                if git.merge_in_progress() {
-                    git.commit_merge("Merge remote changes")?;
-                }
-            }
-            MergeOutcome::Conflicted(paths) => {
-                let identities = crate::cmd::load_identities(global).ok();
-                for path in &paths {
-                    let outcome = resolve(&root, &git, path, identities.as_ref())
-                        .with_context(|| format!("could not resolve {path}"))?;
-                    match &outcome {
-                        Outcome::BothKept { .. } => conflicts.push((path.clone(), outcome)),
-                        _ => resolved.push((path.clone(), outcome)),
+        let paths = match git.merge_no_commit(upstream)? {
+            MergeOutcome::Conflicted(paths) => paths,
+            MergeOutcome::Clean | MergeOutcome::UpToDate => Vec::new(),
+        };
+        // A fast-forward, or nothing to pull, leaves no merge to finish.
+        if git.merge_in_progress() {
+            let finished = match &repository {
+                Some(_) => crate::cmd::sync_repository::finish(&root, &git, &paths, global),
+                None => finish_vaults(&root, &git, &paths, global),
+            };
+            // Never left half done: the next sync would commit what this one left.
+            let abort = |why: &str| {
+                git.merge_abort()
+                    .with_context(|| format!("{why}, and the merge could not be undone"))
+            };
+            match finished {
+                Ok(Merged::Committed(outcomes)) => {
+                    for (path, outcome) in outcomes {
+                        match &outcome {
+                            Outcome::BothKept { .. } => conflicts.push((path, outcome)),
+                            _ => resolved.push((path, outcome)),
+                        }
                     }
                 }
-
-                let summary = if conflicts.is_empty() {
-                    "Merge remote changes".to_string()
-                } else {
-                    format!(
-                        "Merge remote changes, {} unresolved",
-                        plural(conflicts.len(), "conflict", "conflicts")
-                    )
-                };
-                git.commit_merge(&summary)?;
+                Ok(Merged::Refused(code)) => {
+                    abort("the merge was refused")?;
+                    eprintln!(
+                        "  The merge was undone: your files are as you committed them, theirs are on the remote, and \
+                         nothing was pushed."
+                    );
+                    return Ok(code);
+                }
+                Err(error) => {
+                    abort(&format!("{error:#}"))?;
+                    return Err(error.context(
+                        "the merge could not be finished. It was undone: your files are as you committed them, theirs \
+                         are on the remote, and nothing was pushed",
+                    ));
+                }
             }
         }
     }
@@ -159,6 +197,47 @@ pub fn run(args: &SyncArgs, global: &GlobalArgs) -> Result<ExitCode> {
 
     push(&git, &tracking, committed_locally, global, &style)?;
     Ok(ExitCode::Ok)
+}
+
+/// How a merge ended.
+pub(crate) enum Merged {
+    Committed(Vec<(String, Outcome)>),
+    /// It must not be committed; the reason has been said.
+    Refused(ExitCode),
+}
+
+/// Resolve what git would not merge in a version 1 repository, vault by vault, and commit the merge.
+fn finish_vaults(root: &Path, git: &Git, paths: &[String], global: &GlobalArgs) -> Result<Merged> {
+    let identities = match paths.is_empty() {
+        true => None,
+        false => crate::cmd::load_identities(global).ok(),
+    };
+    let mut outcomes = Vec::new();
+    for path in paths {
+        let vault = vault::containing(root, path).context("could not read the vault")?;
+        let codec = match &vault {
+            Some(vault) => Codec::Vault {
+                vault,
+                identities: identities.as_ref(),
+            },
+            None => Codec::Plain,
+        };
+        let outcome = resolve(root, git, path, &codec)
+            .with_context(|| format!("could not resolve {path}"))?;
+        outcomes.push((path.clone(), outcome));
+    }
+    let unresolved = outcomes
+        .iter()
+        .filter(|(_, outcome)| matches!(outcome, Outcome::BothKept { .. }))
+        .count();
+    git.commit_merge(&match unresolved {
+        0 => "Merge remote changes".to_string(),
+        count => format!(
+            "Merge remote changes, {} unresolved",
+            plural(count, "conflict", "conflicts")
+        ),
+    })?;
+    Ok(Merged::Committed(outcomes))
 }
 
 /// Where this repository syncs to.
@@ -279,9 +358,9 @@ fn finish_without_pulling(
     Ok(ExitCode::Ok)
 }
 
-/// What became of one conflicted path.
+/// What became of one path of a merge.
 #[derive(Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     /// Merged by decrypting both sides and their base.
     Merged,
     /// Unmergeable. Both versions survive on disk. Invariant 5, §9.1.
@@ -291,9 +370,11 @@ enum Outcome {
     KeptSurvivor { which: &'static str },
     /// Both sides deleted it, so there is nothing to preserve.
     AcceptedDeletion,
+    /// Encrypted again to the repository's new key.
+    Resealed,
 }
 
-fn resolve(root: &Path, git: &Git, path: &str, identities: Option<&Identities>) -> Result<Outcome> {
+pub(crate) fn resolve(root: &Path, git: &Git, path: &str, codec: &Codec<'_>) -> Result<Outcome> {
     let base = git.stage(1, path);
     let ours = git.stage(2, path);
     let theirs = git.stage(3, path);
@@ -319,11 +400,107 @@ fn resolve(root: &Path, git: &Git, path: &str, identities: Option<&Identities>) 
             git.add_path(path)?;
             Ok(Outcome::KeptSurvivor { which: "theirs" })
         }
-        (Some(ours), Some(theirs)) => merge_both(root, git, path, base, &ours, &theirs, identities),
+        (Some(ours), Some(theirs)) => merge_both(root, git, path, base, &ours, &theirs, codec),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How a conflicted file is opened and written back.
+pub(crate) enum Codec<'a> {
+    /// As it is: a plaintext file, or one the format keeps in the clear.
+    Plain,
+    /// As a version 1 vault lays documents down (Appendix A.3).
+    Vault {
+        vault: &'a Vault,
+        identities: Option<&'a Identities>,
+    },
+    /// A payload of an encrypted version 2 repository, written to its recipient (§6.2). No sealer: none of the
+    /// identities holds it, and nothing is written.
+    Payload {
+        layout: Layout,
+        sealer: Option<&'a Sealer>,
+        identities: Option<&'a Identities>,
+    },
+}
+
+impl Codec<'_> {
+    /// The document inside `stored`, and its name where a container carries one; `None` when it cannot be opened.
+    fn open(&self, stored: &[u8]) -> Option<Loaded> {
+        match self {
+            Codec::Plain => Some(Loaded {
+                name: None,
+                plaintext: Zeroizing::new(stored.to_vec()),
+            }),
+            Codec::Vault { vault, identities } => store::load(vault, stored, *identities).ok(),
+            Codec::Payload {
+                layout, identities, ..
+            } => layout.load(stored, *identities).ok(),
+        }
+    }
+
+    /// Whether a merged document could be written back at all.
+    fn writes(&self) -> bool {
+        !matches!(self, Codec::Payload { sealer: None, .. })
+    }
+
+    /// The bytes that go on disk for a document named `name`.
+    fn seal(&self, name: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Codec::Vault { vault, .. } if vault.is_encrypted() => {
+                let recipients = crypto::parse_recipients(
+                    &vault
+                        .read_recipients()
+                        .context("could not read the recipients file")?,
+                )?;
+                store::store(vault, name, plaintext, Some(&recipients))
+                    .context("could not re-encrypt the document")
+            }
+            Codec::Payload { sealer, .. } => sealer
+                .context("none of your identities has the repository's key")?
+                .seal(name, plaintext),
+            _ => Ok(plaintext.to_vec()),
+        }
+    }
+
+    /// Whether files here are named by their documents' ids (§7.2).
+    fn by_id(&self) -> bool {
+        match self {
+            Codec::Plain => false,
+            Codec::Vault { vault, .. } => store::names_by_id(vault),
+            Codec::Payload { layout, .. } => layout.names_by_id(),
+        }
+    }
+
+    fn suffix(&self) -> String {
+        match self {
+            Codec::Plain => String::new(),
+            Codec::Vault { vault, .. } if vault.is_encrypted() => vault.suffix(),
+            Codec::Vault { .. } => String::new(),
+            Codec::Payload { layout, .. } => layout.suffix().to_string(),
+        }
+    }
+}
+
+/// Text that can be merged line by line. `git merge-file` refuses a file with a NUL byte, valid UTF-8 or not.
+fn is_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0)
+}
+
+/// The name a merged document keeps in its container: the one side that renamed it decides. `None` when both did, apart.
+#[allow(clippy::option_option)]
+fn merged_name<'a>(
+    base: Option<&'a str>,
+    ours: Option<&'a str>,
+    theirs: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    if ours == theirs || theirs == base {
+        Some(ours)
+    } else if ours == base {
+        Some(theirs)
+    } else {
+        None
+    }
+}
+
 fn merge_both(
     root: &Path,
     git: &Git,
@@ -331,118 +508,87 @@ fn merge_both(
     base: Option<Vec<u8>>,
     ours: &[u8],
     theirs: &[u8],
-    identities: Option<&Identities>,
+    codec: &Codec<'_>,
 ) -> Result<Outcome> {
-    let vault = vault::containing(root, path).context("could not read the vault")?;
-    let encrypted = vault.as_ref().map(Vault::is_encrypted).unwrap_or(false);
+    let keep = |reason: &str| keep_both(root, git, path, ours, theirs, codec, reason);
+    if !codec.writes() {
+        return keep("none of your identities has the repository's key, so a merged version could not be written");
+    }
 
-    // Decrypt all three sides. §9.1 is explicit that the base is part of
+    // Open all three sides. §9.1 is explicit that the base is part of
     // this: without it a three-way merge degrades to a two-way one, which
     // reports a conflict for every line either side touched.
-    let decrypt = |bytes: &[u8]| -> Option<Zeroizing<Vec<u8>>> {
-        if !encrypted {
-            return Some(Zeroizing::new(bytes.to_vec()));
-        }
-        let identities = identities?;
-        crypto::decrypt(bytes, identities).ok()
-    };
-
-    let ours_text = decrypt(ours);
-    let theirs_text = decrypt(theirs);
-    let base_text = match &base {
-        Some(base) => decrypt(base),
+    let ours_open = codec.open(ours);
+    let theirs_open = codec.open(theirs);
+    let base_open = match &base {
+        Some(base) => codec.open(base),
         // A file added on both sides has no base. An empty one is correct:
         // every line is then an addition from both sides.
-        None => Some(Zeroizing::new(Vec::new())),
+        None => Some(Loaded {
+            name: None,
+            plaintext: Zeroizing::new(Vec::new()),
+        }),
     };
-
-    let (ours_text, theirs_text, base_text) = match (ours_text, theirs_text, base_text) {
-        (Some(ours), Some(theirs), Some(base)) => (ours, theirs, base),
-        _ => {
-            return keep_both(
-                root,
-                git,
-                path,
-                ours,
-                theirs,
-                vault.as_ref(),
-                identities,
-                "no identity of yours decrypts this document",
-            )
-        }
+    let (Some(ours_open), Some(theirs_open), Some(base_open)) = (ours_open, theirs_open, base_open)
+    else {
+        return keep(
+            "no identity of yours decrypts this document, or what is inside it cannot be read",
+        );
     };
 
     // `git merge-file` merges text. A PDF or a spreadsheet has no lines to
     // merge, and pretending otherwise would corrupt it.
-    if std::str::from_utf8(&ours_text).is_err() || std::str::from_utf8(&theirs_text).is_err() {
-        return keep_both(
-            root,
-            git,
-            path,
-            ours,
-            theirs,
-            vault.as_ref(),
-            identities,
-            "not a text document, so there are no lines to merge",
-        );
+    let sides = [&ours_open, &theirs_open, &base_open];
+    if !sides.iter().all(|side| is_text(&side.plaintext)) {
+        return keep("not a text document, so there are no lines to merge");
     }
+    let Some(name) = merged_name(
+        base_open.name.as_deref(),
+        ours_open.name.as_deref(),
+        theirs_open.name.as_deref(),
+    ) else {
+        return keep("both sides renamed it, each differently");
+    };
 
     // Plaintext lives outside the repository, as everywhere else.
     let workspace = tempfile::tempdir().context("could not create a merge workspace")?;
     let ours_file = workspace.path().join("ours");
     let base_file = workspace.path().join("base");
     let theirs_file = workspace.path().join("theirs");
-    write_private(&ours_file, &ours_text)?;
-    write_private(&base_file, &base_text)?;
-    write_private(&theirs_file, &theirs_text)?;
+    write_private(&ours_file, &ours_open.plaintext)?;
+    write_private(&base_file, &base_open.plaintext)?;
+    write_private(&theirs_file, &theirs_open.plaintext)?;
 
     let clean = git.merge_file(&ours_file, &base_file, &theirs_file)?;
     if !clean {
-        return keep_both(
-            root,
-            git,
-            path,
-            ours,
-            theirs,
-            vault.as_ref(),
-            identities,
-            "both sides changed the same lines",
-        );
+        return keep("both sides changed the same lines");
     }
 
     // `merge-file` wrote the result into the `ours` file.
     let merged =
         Zeroizing::new(std::fs::read(&ours_file).context("could not read the merged document")?);
-
-    let bytes = match (&vault, encrypted) {
-        (Some(vault), true) => {
-            let recipients = crypto::parse_recipients(
-                &vault
-                    .read_recipients()
-                    .context("could not read the recipients file")?,
-            )?;
-            crypto::encrypt(&merged, &recipients, vault.armor())
-                .context("could not re-encrypt the merged document")?
-        }
-        _ => merged.to_vec(),
-    };
+    // Without a container the name is the file's own, and nothing reads this.
+    let name = name.unwrap_or_else(|| leaf(path));
+    let bytes = codec.seal(name, &merged)?;
 
     std::fs::write(root.join(path), &bytes).with_context(|| format!("could not write {path}"))?;
     git.add_path(path)?;
     Ok(Outcome::Merged)
 }
 
+fn leaf(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 /// Keep ours in place and write theirs alongside it. Spec §9.1,
 /// invariant 5.
-#[allow(clippy::too_many_arguments)]
 fn keep_both(
     root: &Path,
     git: &Git,
     path: &str,
     ours: &[u8],
     theirs: &[u8],
-    vault: Option<&Vault>,
-    identities: Option<&Identities>,
+    codec: &Codec<'_>,
     reason: &str,
 ) -> Result<Outcome> {
     // Ours goes back exactly as it was: the merge attempt must leave no
@@ -451,17 +597,13 @@ fn keep_both(
     git.add_path(path)?;
 
     let id = scalar::new_ulid();
-    let alongside = alongside_path(root, path, vault, &id);
+    let alongside = alongside_path(root, path, codec, &id);
 
     // Theirs becomes a new Doc with a fresh id, so that preserving it does
-    // not create a duplicate id (E401). When the vault is encrypted and we
-    // cannot decrypt, the ciphertext is kept verbatim instead — still both
-    // versions, which is what invariant 5 requires.
-    let encrypted = vault.map(Vault::is_encrypted).unwrap_or(false);
-    let bytes = match rewritten_theirs(theirs, vault, identities, &id, encrypted) {
-        Some(bytes) => bytes,
-        None => theirs.to_vec(),
-    };
+    // not create a duplicate id (E401). When it cannot be opened or written,
+    // the bytes are kept verbatim instead — still both versions, which is
+    // what invariant 5 requires.
+    let bytes = rewritten_theirs(theirs, codec, &id).unwrap_or_else(|| theirs.to_vec());
 
     let destination = root.join(&alongside);
     if let Some(parent) = destination.parent() {
@@ -477,45 +619,37 @@ fn keep_both(
     })
 }
 
-/// Theirs, with a fresh `id` if it is a Doc we can read.
-fn rewritten_theirs(
-    theirs: &[u8],
-    vault: Option<&Vault>,
-    identities: Option<&Identities>,
-    id: &str,
-    encrypted: bool,
-) -> Option<Vec<u8>> {
-    let plaintext = if encrypted {
-        crypto::decrypt(theirs, identities?).ok()?
-    } else {
-        Zeroizing::new(theirs.to_vec())
+/// Theirs, as the copy that is kept: with a fresh `id` if it is a Doc we can read and, where a container carries the name,
+/// under a name that says what it is. `None` when its bytes are to be kept as they are.
+fn rewritten_theirs(theirs: &[u8], codec: &Codec<'_>, id: &str) -> Option<Vec<u8>> {
+    let opened = codec.open(theirs)?;
+    let fresh = std::str::from_utf8(&opened.plaintext)
+        .ok()
+        .and_then(|text| doc::with_fresh_id(text, id));
+    let content: &[u8] = match &fresh {
+        Some(text) => text.as_bytes(),
+        // Nothing in it to change, and no container to rename it in.
+        None if !codec.by_id() => return None,
+        None => &opened.plaintext,
     };
-
-    let text = std::str::from_utf8(&plaintext).ok()?;
-    let rewritten = doc::with_fresh_id(text, id)?;
-
-    if !encrypted {
-        return Some(rewritten.into_bytes());
-    }
-    let vault = vault?;
-    let recipients = crypto::parse_recipients(&vault.read_recipients().ok()?).ok()?;
-    crypto::encrypt(rewritten.as_bytes(), &recipients, vault.armor()).ok()
+    let name = opened.name.as_deref().unwrap_or("document");
+    let name = merge::conflict_copy_path::<&str>(name, "", id, &[]);
+    codec.seal(&name, content).ok()
 }
 
-/// Where the other side is written: beside the original, under a name that
-/// says what it is. The name is `fjord-core`'s (`merge::conflict_copy_path`),
-/// so every client names it alike; this only says what is already in the
-/// folder, so that nothing is overwritten.
-fn alongside_path(root: &Path, path: &str, vault: Option<&Vault>, id: &str) -> String {
-    let suffix = vault
-        .filter(|vault| vault.is_encrypted())
-        .map(|vault| vault.suffix())
-        .unwrap_or_default();
-
-    let folder = match path.rfind('/') {
-        Some(at) => root.join(&path[..at]),
-        None => root.to_path_buf(),
+/// Where the other side is written. Beside the original, under a name that says what it is: the name is `fjord-core`'s
+/// (`merge::conflict_copy_path`), so every client names it alike, and this only says what is already in the folder, so that
+/// nothing is overwritten. Where files are named by their ids it is the copy's own id (§7.2).
+fn alongside_path(root: &Path, path: &str, codec: &Codec<'_>, id: &str) -> String {
+    let suffix = codec.suffix();
+    let (directory, folder) = match path.rfind('/') {
+        Some(at) => (&path[..=at], root.join(&path[..at])),
+        None => ("", root.to_path_buf()),
     };
+    if codec.by_id() {
+        return format!("{directory}{id}{suffix}");
+    }
+
     let existing: Vec<String> = std::fs::read_dir(folder)
         .map(|entries| {
             entries
@@ -584,6 +718,11 @@ fn report(
                 "  {} {path} {}",
                 style.dim("−"),
                 style.dim("deleted on both sides")
+            ),
+            Outcome::Resealed => println!(
+                "  {} {path} {}",
+                style.warning("⚠"),
+                style.dim("encrypted again to the repository's new key")
             ),
             Outcome::BothKept { .. } => {}
         }

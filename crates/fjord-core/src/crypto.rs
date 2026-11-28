@@ -40,6 +40,10 @@ pub enum Error {
     /// A recipients file line is not a recipient this build can encrypt to.
     #[error("line {line}: {reason}")]
     Recipient { line: usize, reason: String },
+    /// What was given as a version 2 repository's recipient is not one age X25519 public key. Spec §6.2. The text is never
+    /// repeated: it may be a secret key put where a public one goes.
+    #[error("the repository's recipient is {0}")]
+    RepositoryRecipient(&'static str),
     /// A vault has no recipients, so nothing can be written to it. Spec
     /// §6.2 requires a client to refuse rather than store plaintext.
     #[error("the vault has no recipients, so nothing can be encrypted to it")]
@@ -216,12 +220,37 @@ pub fn parse_recipients(text: &str) -> Result<Recipients, Error> {
     })
 }
 
+/// The one recipient of a version 2 repository: an age X25519 public key exactly as written. Spec §6.2. SSH keys,
+/// passphrases and secret keys are refused, and so is anything with space around it.
+pub fn one_recipient(text: &str) -> Result<Recipients, Error> {
+    if is_secret_key(text) {
+        return Err(Error::RepositoryRecipient(
+            "a secret key; give the public key (age1…) that goes with it",
+        ));
+    }
+    if text != text.trim() {
+        return Err(Error::RepositoryRecipient("surrounded by space"));
+    }
+    match manifest::classify_recipient(text) {
+        Some(RecipientKind::X25519) => parse_recipients(text),
+        Some(RecipientKind::Ssh) => Err(Error::RepositoryRecipient(
+            "an SSH key; it is an age X25519 key (age1…)",
+        )),
+        Some(RecipientKind::Passphrase) => Err(Error::RepositoryRecipient("a passphrase")),
+        Some(RecipientKind::Malformed) | None => {
+            Err(Error::RepositoryRecipient("not an age X25519 key (age1…)"))
+        }
+    }
+}
+
 /// Identities that may decrypt a payload.
 pub struct Identities {
     // `Send + Sync` since age 0.12, which is what `IdentityFile` now hands
     // back. No loss: an identity that can cross a thread boundary is
     // strictly more useful, and the clients will want it.
     parsed: Vec<Box<dyn age::Identity + Send + Sync>>,
+    /// The public keys of the X25519 identities among them: `dyn Identity` cannot say whose it is.
+    public: Vec<String>,
 }
 
 impl std::fmt::Debug for Identities {
@@ -242,6 +271,37 @@ impl Identities {
     pub fn is_empty(&self) -> bool {
         self.parsed.is_empty()
     }
+
+    /// Whether one of these identities is the secret key of the X25519 `recipient`, so that what is written to it can be read
+    /// back. Spec §6.2.
+    pub fn holds(&self, recipient: &str) -> bool {
+        self.public.iter().any(|own| own == recipient)
+    }
+}
+
+/// The identities of an identity file's text that hold exactly the X25519 `recipient`'s secret key: it and no other, so
+/// that whatever they open was written to that key. [`Error::NoIdentities`] when the text has no such key.
+pub fn identity_for(text: &str, recipient: &str) -> Result<Identities, Error> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_secret_key(line))
+        .find(|line| {
+            line.parse::<age::x25519::Identity>()
+                .is_ok_and(|identity| identity.to_public().to_string() == recipient)
+        })
+        .ok_or(Error::NoIdentities)?;
+    parse_identities(line)
+}
+
+/// The public keys of the X25519 secret keys in an identity file's text, in the file's order.
+pub fn x25519_public_keys(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| is_secret_key(line))
+        .filter_map(|line| line.parse::<age::x25519::Identity>().ok())
+        .map(|identity| identity.to_public().to_string())
+        .collect()
 }
 
 /// Parse an identity file: one `AGE-SECRET-KEY-1…` or SSH private key per
@@ -259,7 +319,10 @@ pub fn parse_identities(text: &str) -> Result<Identities, Error> {
     if parsed.is_empty() {
         return Err(Error::NoIdentities);
     }
-    Ok(Identities { parsed })
+    Ok(Identities {
+        parsed,
+        public: x25519_public_keys(text),
+    })
 }
 
 /// Encrypt to every recipient. Spec §6.1, §6.2.
@@ -418,6 +481,42 @@ fn open_with_limit(
 /// report a corrupt payload without asking anyone for a key.
 pub fn is_well_formed(bytes: &[u8]) -> bool {
     age::Decryptor::new(age::armor::ArmoredReader::new(bytes)).is_ok()
+}
+
+/// The most of a payload's header this reads: room for thousands of stanzas, and an end to a file that never closes one.
+const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+
+/// The types of the recipient stanzas in an age payload's header, in order, with the random "grease" stanzas that some
+/// implementations add left out; `None` when the header cannot be read. Spec §6.2.
+///
+/// Needs no identity. A stanza's type (`X25519`, `ssh-ed25519`, `scrypt`, a plugin's) says what kind of recipient the
+/// payload was written to, never **which**: only an identity can answer that. The `age` crate keeps the parsed header to
+/// itself, so its textual part is read here: a version line, then for each recipient a `-> type args` line and its
+/// base64 body, then the `---` line. A body line cannot begin with either, since base64 has no `-`.
+pub fn recipient_stanzas(bytes: &[u8]) -> Option<Vec<String>> {
+    if !is_well_formed(bytes) {
+        return None;
+    }
+    let reader = age::armor::ArmoredReader::new(bytes).take(MAX_HEADER_BYTES);
+    let mut lines = std::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut stanzas = Vec::new();
+    loop {
+        line.clear();
+        if std::io::BufRead::read_until(&mut lines, b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        if line.starts_with(b"---") {
+            return Some(stanzas);
+        }
+        if let Some(rest) = line.strip_prefix(b"-> ") {
+            let kind = rest.split(|byte| matches!(byte, b' ' | b'\n')).next()?;
+            let kind = String::from_utf8_lossy(kind).into_owned();
+            if !kind.ends_with("-grease") {
+                stanzas.push(kind);
+            }
+        }
+    }
 }
 
 /// A freshly generated identity, and the recipient derived from it.
@@ -703,6 +802,98 @@ mod tests {
         assert!(!is_well_formed(b""));
         // A truncated header is not well-formed either.
         assert!(!is_well_formed(b"age-encryption.org/v1\n"));
+    }
+
+    #[test]
+    fn the_recipient_stanzas_are_counted_and_the_grease_left_out() {
+        let first = generate_identity().recipient;
+        let second = generate_identity().recipient;
+        let one = parse_recipients(&first).expect("recipients");
+        let two = parse_recipients(&format!("{first}\n{second}\n")).expect("recipients");
+        for armor in [false, true] {
+            let written = encrypt(b"x", &one, armor).expect("encrypt");
+            assert_eq!(
+                recipient_stanzas(&written),
+                Some(vec!["X25519".to_string()]),
+                "armor {armor}"
+            );
+            let written = encrypt(b"x", &two, armor).expect("encrypt");
+            assert_eq!(
+                recipient_stanzas(&written).map(|s| s.len()),
+                Some(2),
+                "armor {armor}"
+            );
+        }
+        // The header does carry a grease stanza, so leaving it out is what makes the counts above right.
+        let written = encrypt(b"x", &one, false).expect("encrypt");
+        assert!(
+            written.windows(7).any(|window| window == b"-grease"),
+            "age stopped writing grease; this test no longer shows the filter matters"
+        );
+    }
+
+    #[test]
+    fn a_passphrase_payload_says_it_is_one_and_garbage_has_no_stanzas() {
+        let sealed = seal_with_passphrase(b"x", "correct horse", 10).expect("seal");
+        assert_eq!(recipient_stanzas(&sealed), Some(vec!["scrypt".to_string()]));
+        for bytes in [&b""[..], b"not an age file", b"age-encryption.org/v1\n"] {
+            assert_eq!(recipient_stanzas(bytes), None);
+        }
+    }
+
+    #[test]
+    fn identities_know_which_recipient_is_theirs() {
+        let first = generate_identity();
+        let second = generate_identity();
+        let stranger = generate_identity();
+        let file = format!(
+            "# two keys\n{}\n\n{}\n",
+            first.secret.as_str(),
+            second.secret.as_str()
+        );
+        let identities = parse_identities(&file).expect("identities");
+        assert!(identities.holds(&first.recipient));
+        assert!(identities.holds(&second.recipient));
+        assert!(!identities.holds(&stranger.recipient));
+        assert!(!identities.holds(""));
+    }
+
+    #[test]
+    fn the_identity_for_a_recipient_holds_it_and_no_other() {
+        let first = generate_identity();
+        let second = generate_identity();
+        let file = format!("{}\n{}\n", first.secret.as_str(), second.secret.as_str());
+        let own = identity_for(&file, &second.recipient).expect("own");
+        assert_eq!(own.len(), 1);
+        assert!(own.holds(&second.recipient) && !own.holds(&first.recipient));
+        assert!(matches!(
+            identity_for(&file, &generate_identity().recipient),
+            Err(Error::NoIdentities)
+        ));
+    }
+
+    #[test]
+    fn a_repository_takes_one_x25519_recipient_and_never_a_secret() {
+        let identity = generate_identity();
+        // A secret key put where the public one goes is told apart, so that the message can say what to give instead.
+        let secret = one_recipient(identity.secret.as_str()).expect_err("a secret");
+        assert!(secret.to_string().contains("a secret key"), "{secret}");
+        assert_eq!(one_recipient(&identity.recipient).expect("one").len(), 1);
+        for text in [
+            identity.secret.as_str(),
+            &format!(" {}", identity.recipient),
+            &format!("{}\n{}", identity.recipient, identity.recipient),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ",
+            "scrypt",
+            "age1nonsense",
+            "",
+        ] {
+            let refused = one_recipient(text).expect_err(text).to_string();
+            assert!(
+                !refused.contains("AGE-SECRET-KEY-1"),
+                "a secret was echoed: {refused}"
+            );
+        }
     }
 
     #[test]

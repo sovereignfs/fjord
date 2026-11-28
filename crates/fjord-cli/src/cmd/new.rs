@@ -15,19 +15,32 @@
 //! "briefly".
 
 use crate::cli::{ExitCode, GlobalArgs, NewArgs, OpenArgs};
-use crate::cmd::{ensure_writable, find_root, resolve_destination, usage, Style};
+use crate::cmd::{
+    find_root, load_identities, open_for_writing, resolve_destination, usage, Sealer, Style,
+    Writable,
+};
 use anyhow::{Context, Result};
+use fjord_core::crypto::Identities;
 use fjord_core::manifest::{Engine, Kind, Manifest};
+use fjord_core::repository::Repository;
 use fjord_core::vault::{self, Vault};
-use fjord_core::{crypto, doc, journal, path as rules, scalar, site, store, REPOSITORY_MANIFEST};
+use fjord_core::{
+    crypto, doc, journal, path as rules, scalar, site, store, REPOSITORY_MANIFEST,
+    RESERVED_DIRECTORY,
+};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub fn run(args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
-    if let Some(code) = ensure_writable(&root)? {
-        return Ok(code);
+    match open_for_writing(&root)? {
+        Ok(Writable::Vaults) => in_a_vault(&root, args, global),
+        Ok(Writable::Repository(repository)) => in_the_repository(&repository, args, global),
+        Err(code) => Ok(code),
     }
+}
 
+fn in_a_vault(root: &Path, args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
     // With a path, a Doc where it is asked for. Without one, in a journal, an entry dated now and
     // filed by that date (spec §3.1).
     let (relative, date, post) = match &args.path {
@@ -38,12 +51,12 @@ pub fn run(args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
                      a Doc at a path is dated by editing its `date`",
                 ));
             }
-            match destination(&root, path) {
+            match destination(root, path) {
                 Ok(relative) => (relative, None, None),
                 Err(message) => return Ok(usage(message)),
             }
         }
-        None => match generated(&root, args)? {
+        None => match generated(root, args)? {
             Ok(made) => (made.relative, Some(made.date), made.post),
             Err(message) => return Ok(usage(message)),
         },
@@ -56,7 +69,7 @@ pub fn run(args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
         return Ok(usage(message));
     }
 
-    let vault = match vault::containing(&root, &relative)
+    let vault = match vault::containing(root, &relative)
         .context("could not read the repository's vaults")?
     {
         Some(vault) => vault,
@@ -105,29 +118,7 @@ pub fn run(args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
         None
     };
 
-    let contents = match (&date, &post) {
-        // A site's post has what its engine reads.
-        (Some(date), Some((engine, draft))) => site::new_post(
-            engine,
-            &id,
-            args.title.as_deref().unwrap_or(""),
-            &scalar::now_rfc3339_utc(),
-            date,
-            *draft,
-        ),
-        // An entry needs no title: it is read by its date.
-        (Some(date), None) => {
-            doc::new_entry(&id, args.title.as_deref(), &scalar::now_rfc3339_utc(), date)
-        }
-        _ => {
-            let title = match &args.title {
-                Some(title) => title.clone(),
-                None => default_title(&relative),
-            };
-            doc::new_document(&id, &title, &scalar::now_rfc3339_utc())
-        }
-    }
-    .context("could not build the document's frontmatter")?;
+    let contents = contents_of(args, &relative, &id, date.as_deref(), post.as_ref())?;
 
     let absolute = root.join(&on_disk);
     if let Some(parent) = absolute.parent() {
@@ -140,6 +131,50 @@ pub fn run(args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
         .with_context(|| format!("could not encode {on_disk}"))?;
     write_new(&absolute, &bytes).with_context(|| format!("could not write {on_disk}"))?;
 
+    finish(&on_disk, &relative, &id, args, global)
+}
+
+/// A new Doc's text: a post as its site's engine reads one, an entry dated for a journal, or a document.
+fn contents_of(
+    args: &NewArgs,
+    relative: &str,
+    id: &str,
+    date: Option<&str>,
+    post: Option<&(Engine, bool)>,
+) -> Result<String> {
+    match (date, post) {
+        // A site's post has what its engine reads.
+        (Some(date), Some((engine, draft))) => site::new_post(
+            engine,
+            id,
+            args.title.as_deref().unwrap_or(""),
+            &scalar::now_rfc3339_utc(),
+            date,
+            *draft,
+        ),
+        // An entry needs no title: it is read by its date.
+        (Some(date), None) => {
+            doc::new_entry(id, args.title.as_deref(), &scalar::now_rfc3339_utc(), date)
+        }
+        _ => {
+            let title = match &args.title {
+                Some(title) => title.clone(),
+                None => default_title(relative),
+            };
+            doc::new_document(id, &title, &scalar::now_rfc3339_utc())
+        }
+    }
+    .context("could not build the document's frontmatter")
+}
+
+/// Say what was made, and open it unless asked not to.
+fn finish(
+    on_disk: &str,
+    relative: &str,
+    id: &str,
+    args: &NewArgs,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
     let style = Style::detect();
     if !global.quiet {
         println!("  {} {on_disk}", style.good("created"));
@@ -158,18 +193,194 @@ pub fn run(args: &NewArgs, global: &GlobalArgs) -> Result<ExitCode> {
         // is worth saying out loud but is not a failure.
         eprintln!(
             "note: no editor configured, so {on_disk} was not opened. \
-             Set $EDITOR, or use `fjord open {}`",
-            relative
+             Set $EDITOR, or use `fjord open {relative}`"
         );
         return Ok(ExitCode::Ok);
     }
 
     let open = OpenArgs {
-        path: PathBuf::from(&on_disk),
+        path: PathBuf::from(on_disk),
         editor: None,
         commit: false,
     };
     crate::cmd::open::run(&open, global)
+}
+
+fn in_the_repository(
+    repository: &Repository,
+    args: &NewArgs,
+    global: &GlobalArgs,
+) -> Result<ExitCode> {
+    let root = repository.root();
+    let (relative, date, post) = match &args.path {
+        Some(path) => {
+            if args.date.is_some() || args.draft {
+                return Ok(usage(
+                    "--date and --draft are for an entry or a post made without a path; \
+                     a Doc at a path is dated by editing its `date`",
+                ));
+            }
+            match destination(root, path) {
+                Ok(relative) => (relative, None, None),
+                Err(message) => return Ok(usage(message)),
+            }
+        }
+        None => match generated_in(repository, args) {
+            Ok(made) => (made.relative, Some(made.date), made.post),
+            Err(message) => return Ok(usage(message)),
+        },
+    };
+    if let Some(message) = offending_component(&relative) {
+        return Ok(usage(message));
+    }
+    if relative.split('/').any(|component| component == ".git")
+        || relative.split('/').next() == Some(RESERVED_DIRECTORY)
+    {
+        return Ok(usage(format!(
+            "{relative} is under a directory that is not the repository's content"
+        )));
+    }
+    // In a plaintext repository a Doc is part of the content, or Fjord would not show it. An encrypted one encrypts
+    // every file wherever it is (spec §3.3, §6.5).
+    if !repository.is_encrypted() && repository.classify(&relative).is_none() {
+        return Ok(usage(format!(
+            "{relative} is outside the repository's content directory, {}",
+            repository
+                .content_directory()
+                .unwrap_or("which fjord.json does not name usably")
+        )));
+    }
+    if crate::cmd::checkout::find(root, "")?.is_some() {
+        return Ok(usage(
+            "the repository is checked out. Make the file where you want it, and `fjord encrypt .` encrypts it",
+        ));
+    }
+    let identities = match repository.is_encrypted() {
+        true => Some(load_identities(global)?),
+        false => None,
+    };
+    let sealer = match Sealer::of(repository, identities.as_ref()) {
+        Ok(sealer) => sealer,
+        Err(code) => return Ok(code),
+    };
+
+    // Two documents of one name in one folder could not both be checked out (§6.6). A made-up name takes a number, as a
+    // copy does, and a name that was asked for is refused.
+    let names = names_in(repository, parent_of(&relative), identities.as_ref())?;
+    let taken = |relative: &str| {
+        let leaf = relative.rsplit('/').next().unwrap_or(relative);
+        names.contains(&leaf.to_lowercase())
+    };
+    let relative = match args.path {
+        None => numbered(&relative, taken),
+        Some(_) if taken(&relative) => return Ok(usage(format!("{relative} already exists"))),
+        Some(_) => relative,
+    };
+
+    // Where files are named by their ids (§7.2), the id has to exist before the path can be known.
+    let id = scalar::new_ulid();
+    let (directory, leaf) = match relative.rsplit_once('/') {
+        Some((directory, leaf)) => (format!("{directory}/"), leaf),
+        None => (String::new(), relative.as_str()),
+    };
+    let name = repository
+        .layout()
+        .on_disk_name(leaf, Some(&id))
+        .with_context(|| format!("{relative} cannot be stored here"))?;
+    let on_disk = format!("{directory}{name}");
+    if root.join(&on_disk).exists() {
+        return Ok(usage(format!("{on_disk} already exists")));
+    }
+    let contents = contents_of(args, &relative, &id, date.as_deref(), post.as_ref())?;
+    let bytes = sealer.seal(leaf, contents.as_bytes())?;
+    let absolute = root.join(&on_disk);
+    if let Some(parent) = absolute.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    write_new(&absolute, &bytes).with_context(|| format!("could not write {on_disk}"))?;
+    finish(&on_disk, &relative, &id, args, global)
+}
+
+/// The names of the documents already in a folder of a version 2 repository, lowercased: its files', and, where files
+/// are named by their ids, the ones inside the payloads (§7.2). A payload that cannot be opened names nothing.
+fn names_in(
+    repository: &Repository,
+    directory: &str,
+    identities: Option<&Identities>,
+) -> Result<BTreeSet<String>> {
+    let layout = repository.layout();
+    let entries = match std::fs::read_dir(repository.root().join(directory)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(format!("could not read {directory}")))
+        }
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("could not read {directory}"))?;
+        let mut name = entry.file_name().to_string_lossy().to_string();
+        if layout.is_encrypted() {
+            if let Some(logical) = name.strip_suffix(layout.suffix()) {
+                name = logical.to_string();
+                if layout.names_by_id() {
+                    let stored = std::fs::read(entry.path())
+                        .with_context(|| format!("could not read {}", entry.path().display()))?;
+                    if let Ok(loaded) = layout.load(&stored, identities) {
+                        name = loaded.name.unwrap_or(name);
+                    }
+                }
+            }
+        }
+        names.insert(name.to_lowercase());
+    }
+    Ok(names)
+}
+
+fn parent_of(relative: &str) -> &str {
+    relative
+        .rsplit_once('/')
+        .map_or("", |(directory, _)| directory)
+}
+
+/// [`generated`] for a version 2 repository, whose entries and posts go in its content directory. A name that is taken
+/// is numbered by the caller.
+fn generated_in(repository: &Repository, args: &NewArgs) -> std::result::Result<Generated, String> {
+    let manifest = repository.manifest();
+    let kind = manifest.kind().declared();
+    if kind != Kind::Journal && kind != Kind::Ssg {
+        return Err(format!(
+            "a path is required: this repository is a {}, and only a journal or a site makes \
+             one without",
+            kind.as_str()
+        ));
+    }
+    let Some(content) = repository.content_directory() else {
+        return Err("fjord.json's content cannot be used (E113). Give a path".to_string());
+    };
+    let (mut leaf, date, post) = dated(manifest, &kind, args)?;
+    // A site whose content is Jekyll's `_posts` itself: a post goes straight into it, and drafts live outside it.
+    if kind == Kind::Ssg && content.rsplit('/').next() == Some("_posts") {
+        match leaf.strip_prefix("_posts/") {
+            Some(post) => leaf = post.to_string(),
+            None if leaf.starts_with("_drafts/") => {
+                return Err(format!(
+                    "Jekyll keeps drafts in `_drafts`, outside this site's content, {content}. Give a path"
+                ))
+            }
+            None => {}
+        }
+    }
+    let relative = match content {
+        "" => leaf,
+        content => format!("{content}/{leaf}"),
+    };
+    Ok(Generated {
+        relative,
+        date,
+        post,
+    })
 }
 
 /// What `fjord new` made up for itself, with no path to go on.
@@ -208,54 +419,70 @@ fn generated(root: &Path, args: &NewArgs) -> Result<std::result::Result<Generate
         }
     };
 
+    let (leaf, date, post) = match dated(&manifest, &kind, args) {
+        Ok(made) => made,
+        Err(message) => return Ok(Err(message)),
+    };
+    let base = format!("{}/{leaf}", vault.directory);
+    Ok(Ok(Generated {
+        relative: numbered(&base, |relative| root.join(relative).exists()),
+        date,
+        post,
+    }))
+}
+
+/// What [`dated`] makes up: a file name below the content, the entry's `date`, and for a site's post its engine and
+/// whether it is a draft.
+type Dated = (String, String, Option<(Engine, bool)>);
+
+/// The name and the date of a new entry or post (spec §3.1, §8.1).
+fn dated(manifest: &Manifest, kind: &Kind, args: &NewArgs) -> std::result::Result<Dated, String> {
     let date = match &args.date {
         Some(date) if scalar::is_rfc3339(date) => date.clone(),
         Some(date) => {
-            return Ok(Err(format!(
+            return Err(format!(
                 "--date {date} is not an RFC 3339 date-time with an offset, such as \
                  2026-11-02T08:14:00+05:30"
-            )))
+            ))
         }
         None => now_here(),
     };
 
-    let (leaf, post) = if kind == Kind::Ssg {
+    if *kind == Kind::Ssg {
         let engine =
             match manifest.ssg_engine() {
                 Some(engine @ (Engine::Astro | Engine::Jekyll)) => engine,
-                _ => return Ok(Err(
+                _ => return Err(
                     "this site's engine is not one this version knows (astro or jekyll), so it \
                      does not know where a post goes. Give a path"
                         .to_string(),
-                )),
+                ),
             };
         let title = args.title.as_deref().unwrap_or("");
         match site::post_path(&engine, &date, title, args.draft) {
-            Some(leaf) => (leaf, Some((engine, args.draft))),
-            None => return Ok(Err(format!("{date} cannot name a post"))),
+            Some(leaf) => Ok((leaf, date, Some((engine, args.draft)))),
+            None => Err(format!("{date} cannot name a post")),
         }
     } else {
         if args.draft {
-            return Ok(Err("--draft is for a post in a site".to_string()));
+            return Err("--draft is for a post in a site".to_string());
         }
         match journal::entry_path(&date) {
-            Some(leaf) => (leaf, None),
-            None => return Ok(Err(format!("{date} cannot name an entry"))),
+            Some(leaf) => Ok((leaf, date, None)),
+            None => Err(format!("{date} cannot name an entry")),
         }
-    };
-    // Two in one minute (or with one title): the second takes a number, as a copy does.
-    let base = format!("{}/{leaf}", vault.directory);
-    let mut relative = base.clone();
+    }
+}
+
+/// `base`, or `base` with `-2`, `-3`, … before its `.md`, whichever is free first.
+fn numbered(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut relative = base.to_string();
     let mut number = 2;
-    while root.join(&relative).exists() {
+    while taken(&relative) {
         relative = format!("{}-{number}.md", base.trim_end_matches(".md"));
         number += 1;
     }
-    Ok(Ok(Generated {
-        relative,
-        date,
-        post,
-    }))
+    relative
 }
 
 /// Now, at this machine's offset from UTC, as a `date` (spec §8.1). Where the offset cannot be told

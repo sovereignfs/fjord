@@ -14,10 +14,65 @@ tagging it.
 
 ### Added
 
+- **`fjord verify` reads format version 2** (spec §2–§12, RFC 0005): one `fjord.json` and no vaults, an encrypted repository with
+  one recipient, a `content` directory. New diagnostics `E113` (`content` is not a directory of the repository), `E307` (`encryption`
+  is neither an object nor `null`), `E308` (a payload with no X25519 recipient) and `W607` (a payload with further recipients too).
+  `--json` adds `repository`.
+  `fjord migrate`, which moves a version 1 repository to version 2, comes later.
+- **The commands work in a version 2 repository** (RFC 0005):
+  - `ls`, `grep` and `status` read it.
+  - `new`, `open`, and `encrypt` and `decrypt` of one file write it, to its one recipient, with an identity that holds that key.
+  - `decrypt .` and `encrypt .` check the whole repository out and in; `--permanent` encrypts a plaintext one, or makes an
+    encrypted one plaintext.
+  - `sync` merges its documents as plaintext, and undoes a merge that would commit something wrong. Where the key was replaced
+    on one machine, it encrypts what another wrote meanwhile to the new key.
+  - `key show` shows your public key and whether it is the repository's; `key replace` makes a new key, encrypts every file to it
+    and commits, keeping the old key, which the history still needs. It revokes nothing.
+  - `rekey`, `vault`, `key add|list|remove`, `export`, `import` and `verify --fix` are for version 1 and refuse it.
+- **`fjord-core` plans a migration from version 1** (spec A.8): `migrate::plan` says whether a repository migrates in place or splits into one
+  per vault, or why it is refused, and `migrate::reseal` encrypts a payload again to the one key, only if it must. `fjord migrate` comes later.
+- **`fjord-core` can make and write version 2 repositories** (RFC 0005): `scaffold::v2` and `adopt::v2` plan new, adopted and converted ones,
+  and `store::Writer` seals payloads to a repository's one recipient, only if one of your identities holds it. `repository` walks one on
+  disk.
 - **`fjord-core`'s `site` module knows a site's images** (RFC 0004): `image_type` (PNG, JPEG, WebP, GIF and AVIF by their first bytes; never SVG), `image_dir` (an `images/` folder in the site's vault, or `assets/images/` for a Jekyll vault under an underscore directory, which Jekyll does not serve), `image_name`, `image_ref` (the form each engine reads) and `refers_to`. Nothing of the format changes; spec §1.1 says a client may present images as a library.
+
+### Changed
+
+- **breaking: `fjord init` makes version 2 repositories.** A drive is plaintext unless `--encrypt` is given, a journal is
+  encrypted unless `--no-encrypt` is, and a site never is. An encrypted one is made for your identity's key (`--identity`,
+  or the default one, made if there is none and kept outside the repository), so it can be written to at once.
+- **breaking: `fjord init --adopt` makes version 2 repositories too.** `--content <dir>` names the content folder in place
+  of `--vault`, `--encrypt-existing` encrypts the whole directory through a checkout, and ignored files, staged changes,
+  links, `.age` files and nested repositories stop it before anything is written. `--json` of both reports `encrypted`,
+  `recipient` and `identity` in place of `vaults`.
+- **breaking: the specification is version 2.** Vaults are withdrawn: a repository is encrypted as a whole to one key, or not at all.
+  Version 1 is kept in the specification's Appendix A, and its repositories are checked and used as before.
+- `E103` is for a format version newer than 2 (version 2 is read).
+- **A checkout leaves a payload that would decrypt to a `.gitignore` or `.gitattributes` encrypted,** in a vault too, and is undone if
+  git would see any file it decrypted.
+- The messages of `E112`, `E201`, `E208`, `E209` and `E302` are worded for both versions; their codes and meanings are as they were.
 
 ### Fixed
 
+- **`fjord sync` no longer commits over a merge left unfinished.** After a sync that failed while resolving a conflict, the
+  next one committed this machine's version of the conflicted file, dropped the other from the repository's files, and pushed;
+  the dropped version stayed only in git's history. `sync` now refuses while a merge is unfinished, and a sync that cannot
+  resolve a conflict undoes the whole merge. Affects 0.5.0 and earlier: if a sync has failed on you, find the merge it
+  finished (`git log --merges`, usually named "Sync local changes"); the version it dropped is in the second parent,
+  `git show <commit>^2:<file>`.
+- **`fjord sync` and `fjord open` work in a vault whose files are named by their ids** (`fileNaming: "id"`). `sync` failed on any
+  conflict there, and `open` gave the editor the payload's archive, not the document, and saved an edit without one, which then
+  could not be read as a document. If you edited such a file with `open`, `age -d` on its payload gives what your editor saved,
+  the archive with your changes in it rather than a clean document; git's history holds the version before.
+- **`fjord sync` keeps both versions of a file with a NUL byte in it,** where it failed.
+- **A checkout does not follow a symbolic link** made in it: check-in refuses.
+- **`fjord encrypt <vault> --permanent --identity -`** reads the identity from stdin once, where it failed part of the way.
+- **`fjord decrypt <file> --out` into another repository's encrypted vault is refused** too.
+- **A path is found in the repository** though a file of the same name sits beside the working directory.
+- **`--permanent` says what the history keeps and who can read the files even with `--yes`.**
+- **`fjord encrypt <file>`, `fjord decrypt <file> --out` into the repository and `fjord key add|remove` refuse a repository of a
+  format version this build does not write**, as the other commands do (spec §10.1). They did not check, and with a vault left in
+  such a repository they wrote to it.
 - **A new encrypted vault's `recipients.txt` no longer says it is for "the Private vault"** and names that directory in its instructions, whatever the vault is called.
 - **A title with `<` in it is not raw HTML in a new document's heading**: `fjord new` writes `\<`, so the first line of a document is not something an editor has to refuse.
 - **A vault name that cannot be is refused in plainer words**, without a section of the specification in them.

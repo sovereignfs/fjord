@@ -1,0 +1,3 @@
+# Text is stored with one line ending, and ciphertext is never diffed or merged (spec §9).
+*           text=auto eol=lf
+*.age       binary -diff -merge

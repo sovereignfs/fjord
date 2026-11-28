@@ -15,6 +15,10 @@
 //! Each variant cites the section of `docs/specs/Fjord.spec.md` it enforces, so that a change
 //! to the specification can be traced to the checks it affects.
 //!
+//! Codes are checked for the format version a repository declares. Some are **version 1 only**: they are about vaults, which
+//! version 2 withdrew (spec Appendix A), and are said so below. They are not retired, since a version 1 repository is still
+//! checked.
+//!
 //! # Reserved numbers
 //!
 //! `E107`, `E205` and `W603` are **reserved and MUST NOT be assigned**. They
@@ -55,60 +59,63 @@ pub enum Code {
     ManifestMissing,
     /// `fjord.json` is not valid JSON. Spec §3.
     ManifestUnparseable,
-    /// `fjord` version exceeds what this build implements. Spec §10.1.
+    /// `fjord` version exceeds the newest this build reads. Spec §10.1.
     ///
     /// Reading is permitted; writing must be refused.
     UnsupportedVersion,
-    /// A required manifest field is absent. Spec §3, §4.
+    /// A required manifest field is absent. Spec §3, §3.2; version 1: Appendix A.
     RequiredFieldMissing,
     /// A field that must be a ULID is not one. Spec §8.3.
     InvalidUlid,
-    /// A vault listed in `fjord.json` is not present on disk. Spec §2.1.
+    /// Version 1 only. A vault listed in `fjord.json` is not present on disk. Appendix A.2.
     VaultNotOnDisk,
-    /// A vault's `id` disagrees between the two manifests. Spec §3.
+    /// Version 1 only. A vault's `id` disagrees between the two manifests. Appendix A.3.
     VaultIdMismatch,
     /// `.gitattributes` is missing or lacks the `*.age -merge` guard. Spec §9.
     MergeGuardMissing,
     /// A field is present but its value is not valid for its type or
     /// domain. Spec §3, §4, §4.1, §7.
     ///
-    /// The general case, for fields with no dedicated code: `vaults` that is
-    /// not an array, `fileNaming` that is neither `"plain"` nor `"id"`,
+    /// The general case, for fields with no dedicated code: `fileNaming` that is
+    /// neither `"plain"` nor `"id"`, `content` that is not a string,
     /// `encryption.armor` that is not a boolean. Distinct from
     /// [`Code::RequiredFieldMissing`], which is about absence — reporting a
     /// malformed value as a missing field would send a user looking for the
     /// wrong thing.
     InvalidFieldValue,
-    /// A `journal` or `ssg` repository does not have exactly one vault. Spec §3.1.
+    /// Version 1 only. A `journal` or `ssg` repository does not have exactly one vault. Appendix A.1.
     ///
     /// The repository is still readable: a client presents it as files and says which rule it
     /// breaks.
     KindVaultCount,
-    /// An `ssg` repository's vault is encrypted. Spec §3.1.
+    /// An `ssg` repository, or in version 1 its vault, is encrypted. Spec §3.1.
     ///
     /// A site is published, and one built from ciphertext would need its key in the build.
     EncryptedSiteVault,
+    /// `content` does not name a directory of the repository: it is missing, not a directory, or under `.git` or
+    /// `.fjord/`. Spec §3.3. (A `content` that leaves the repository is [`Code::PathTraversal`].)
+    ContentNotADirectory,
 
     // --- E2xx vault ------------------------------------------------------
-    /// An unencrypted file is present inside an encrypted vault. Spec §6.5.
+    /// An unencrypted file is present where files must be encrypted. Spec §6.5.
     ///
     /// The most serious diagnostic in the set: it means plaintext has been
     /// committed to a vault the user believes is protected.
     PlaintextInEncryptedVault,
-    /// `fjord.vault.json` is not valid JSON. Spec §4.
+    /// Version 1 only. `fjord.vault.json` is not valid JSON. Appendix A.3.
     VaultManifestUnparseable,
-    /// `encryption.tool` names something other than `age`. Spec §4.1.
+    /// `encryption.tool` names something other than `age`. Spec §3.2.
     UnsupportedEncryptionTool,
-    /// The recipients file named by the manifest is absent. Spec §6.2.
+    /// Version 1 only. The recipients file named by the manifest is absent. Appendix A.4.
     RecipientsFileMissing,
-    /// A passphrase recipient appears in the recipients file. Spec §6.2.
+    /// A passphrase is declared as a recipient. Spec §6.2.
     PassphraseRecipient,
-    /// A vault is nested inside another vault. Spec §2.3.
+    /// Version 1 only. A vault is nested inside another vault. Appendix A.2.
     NestedVault,
-    /// An encrypted vault lacks its plaintext-guard `.gitignore`. Spec §6.5.
+    /// An encrypted repository, or vault, lacks its plaintext-guard `.gitignore`. Spec §6.5.
     PlaintextGuardMissing,
-    /// A line in the recipients file is neither a comment nor a recipient.
-    /// Spec §6.2.
+    /// A recipient is not one that may be used: a line of a version 1 recipients file that is neither a comment nor
+    /// a recipient, or an `encryption.recipient` that is not an age X25519 recipient. Spec §6.2.
     MalformedRecipient,
 
     // --- E3xx encryption -------------------------------------------------
@@ -119,7 +126,7 @@ pub enum Code {
     /// replaced by a merge conflict, corrupted in transfer. Authenticating
     /// the body requires a key, so that happens when the file is read.
     CorruptPayload,
-    /// An `.age` file is present in a plaintext vault. Spec §6.
+    /// An `.age` file is present in plaintext content. Spec §6.
     EncryptedFileInPlaintextVault,
     /// A tar container does not hold exactly one regular file, or its entry
     /// name contains a path component. Spec §6.4.
@@ -129,8 +136,16 @@ pub enum Code {
     FileNameNotUlid,
     /// `container` is `"none"` while `fileNaming` is `"id"`. Spec §7.2.
     ContainerRequiredForIdNaming,
-    /// `fileNaming` is `"id"` on a vault that is not encrypted. Spec §7.2.
+    /// Version 1 only. `fileNaming` is `"id"` on a vault that is not encrypted. Spec §7.2. Version 2 keeps
+    /// `fileNaming` inside `encryption`, so it cannot be said of a plaintext repository.
     IdNamingOnPlaintextVault,
+    /// `encryption` is neither an object nor `null`, so whether the repository is encrypted cannot be told, and
+    /// nothing may be written to it. Spec §3.2.
+    EncryptionUnreadable,
+    /// A payload of a version 2 repository names no age X25519 recipient (only a passphrase, an SSH or a plugin
+    /// recipient, or none), so the repository's identity cannot open it. Spec §6.2. Its header says so, which needs
+    /// no identity.
+    PayloadWithoutX25519Recipient,
 
     // --- E4xx documents --------------------------------------------------
     /// Two documents claim the same `id`. Spec §8.2.
@@ -170,13 +185,13 @@ pub enum Code {
     SymlinkEscapesRepository,
 
     // --- W6xx warnings ---------------------------------------------------
-    /// A vault exists on disk but is absent from `fjord.json`. Spec §2.1.
+    /// Version 1 only. A vault exists on disk but is absent from `fjord.json`. Appendix A.2.
     ///
     /// Not an error: the filesystem is authoritative. The manifest should be
     /// repaired.
     VaultNotInManifest,
-    /// An encrypted vault has no recipients. Valid, but nothing can be
-    /// written to it. Spec §6.2.
+    /// Version 1 only. An encrypted vault has no recipients. Valid, but nothing can be
+    /// written to it. Appendix A.4.
     NoRecipients,
     /// A file exceeds the recommended size. Spec §1.1.
     FileTooLarge,
@@ -188,6 +203,12 @@ pub enum Code {
     /// Not an error: other tools write dates in other forms (Jekyll's
     /// `2026-11-02 08:14:00 +0530`), and §2.1 requires them to be tolerated.
     InvalidDate,
+    /// A payload of a version 2 repository has an X25519 recipient and further recipients besides. Spec §6.2.
+    ///
+    /// Not an error: a reader opens it with any recipient it holds the identity for. But a writer must encrypt to the
+    /// repository's recipient alone, and somebody else may be able to read this file. Which recipient a stanza is for
+    /// cannot be told without an identity.
+    PayloadHasOtherRecipients,
 }
 
 impl Code {
@@ -206,6 +227,7 @@ impl Code {
             InvalidFieldValue => "E110",
             KindVaultCount => "E111",
             EncryptedSiteVault => "E112",
+            ContentNotADirectory => "E113",
 
             PlaintextInEncryptedVault => "E201",
             VaultManifestUnparseable => "E202",
@@ -222,6 +244,8 @@ impl Code {
             FileNameNotUlid => "E304",
             ContainerRequiredForIdNaming => "E305",
             IdNamingOnPlaintextVault => "E306",
+            EncryptionUnreadable => "E307",
+            PayloadWithoutX25519Recipient => "E308",
 
             DuplicateId => "E401",
             FrontmatterUnparseable => "E402",
@@ -243,6 +267,7 @@ impl Code {
             FileTooLarge => "W604",
             PathTooLong => "W605",
             InvalidDate => "W606",
+            PayloadHasOtherRecipients => "W607",
         }
     }
 
@@ -260,23 +285,26 @@ impl Code {
             MergeGuardMissing => ".gitattributes missing or lacks the *.age -merge guard",
             InvalidFieldValue => "field value is not valid for its type or domain",
             KindVaultCount => "a journal or ssg repository must have exactly one vault",
-            EncryptedSiteVault => "the vault of an ssg repository must be plaintext",
+            EncryptedSiteVault => "an ssg repository's content must be plaintext",
+            ContentNotADirectory => "content is not a directory of the repository",
 
-            PlaintextInEncryptedVault => "plaintext file in an encrypted vault",
+            PlaintextInEncryptedVault => "plaintext file where files must be encrypted",
             VaultManifestUnparseable => "fjord.vault.json is not valid JSON",
             UnsupportedEncryptionTool => "encryption.tool is not supported",
             RecipientsFileMissing => "recipients file is missing",
             PassphraseRecipient => "passphrase recipient is not permitted",
             NestedVault => "nested vaults are not permitted in version 1",
-            PlaintextGuardMissing => "encrypted vault is missing its plaintext-guard .gitignore",
-            MalformedRecipient => "malformed line in the recipients file",
+            PlaintextGuardMissing => "plaintext-guard .gitignore is missing or incomplete",
+            MalformedRecipient => "malformed recipient",
 
             CorruptPayload => "age payload is corrupt or unreadable",
-            EncryptedFileInPlaintextVault => ".age file in a plaintext vault",
+            EncryptedFileInPlaintextVault => ".age file in plaintext content",
             MalformedContainer => "tar container is malformed",
             FileNameNotUlid => "fileNaming is \"id\" but the file name is not a ULID",
             ContainerRequiredForIdNaming => "container is \"none\" but fileNaming is \"id\"",
             IdNamingOnPlaintextVault => "fileNaming is \"id\" on a plaintext vault",
+            EncryptionUnreadable => "encryption is neither an object nor null",
+            PayloadWithoutX25519Recipient => "payload is not written to an age X25519 recipient",
 
             DuplicateId => "duplicate id",
             FrontmatterUnparseable => "frontmatter is not a YAML mapping",
@@ -298,6 +326,7 @@ impl Code {
             FileTooLarge => "file exceeds 25 MB; Fjord is for documents, not media",
             PathTooLong => "path exceeds 240 bytes and may fail to check out on Windows",
             InvalidDate => "date is not an RFC 3339 date-time or full-date",
+            PayloadHasOtherRecipients => "payload is written to more than the one recipient",
         }
     }
 
@@ -307,7 +336,8 @@ impl Code {
             | Code::NoRecipients
             | Code::FileTooLarge
             | Code::PathTooLong
-            | Code::InvalidDate => Severity::Warning,
+            | Code::InvalidDate
+            | Code::PayloadHasOtherRecipients => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -339,6 +369,7 @@ impl Code {
             InvalidFieldValue,
             KindVaultCount,
             EncryptedSiteVault,
+            ContentNotADirectory,
             PlaintextInEncryptedVault,
             VaultManifestUnparseable,
             UnsupportedEncryptionTool,
@@ -353,6 +384,8 @@ impl Code {
             FileNameNotUlid,
             ContainerRequiredForIdNaming,
             IdNamingOnPlaintextVault,
+            EncryptionUnreadable,
+            PayloadWithoutX25519Recipient,
             DuplicateId,
             FrontmatterUnparseable,
             DocumentIdInvalid,
@@ -371,6 +404,7 @@ impl Code {
             FileTooLarge,
             PathTooLong,
             InvalidDate,
+            PayloadHasOtherRecipients,
         ]
     }
 }
@@ -443,7 +477,7 @@ mod tests {
     fn all_is_complete() {
         // Update this count deliberately when adding a code, so that adding
         // one without adding a fixture is a visible decision.
-        assert_eq!(Code::all().len(), 43);
+        assert_eq!(Code::all().len(), 47);
     }
 
     /// The module doc burns three numbers. A code that reuses one would make

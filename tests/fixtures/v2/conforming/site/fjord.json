@@ -1,0 +1,11 @@
+{
+  "fjord": 2,
+  "id": "01jagc4k7pqw2xn8rvty5zb3md",
+  "name": "Site",
+  "createdAt": "2026-11-27T09:34:00Z",
+  "kind": "ssg",
+  "ssg": {
+    "engine": "astro"
+  },
+  "content": "src/content"
+}

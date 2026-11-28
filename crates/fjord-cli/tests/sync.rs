@@ -13,6 +13,8 @@
 //! under test is a three-way merge of ciphertext and there is no honest way
 //! to fake one.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -123,16 +125,7 @@ fn world() -> World {
     let report: serde_json::Value = serde_json::from_slice(&generated.stdout).expect("json");
     let recipient = report["recipient"].as_str().expect("recipient").to_string();
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &first.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0));
+    common::v1::drive(&first);
 
     let world = World {
         temp,
@@ -141,8 +134,7 @@ fn world() -> World {
         second,
     };
 
-    let added = world.first(&["key", "add", &recipient, "--vault", "Private"]);
-    assert_eq!(added.status.code(), Some(0));
+    common::v1::add_recipient(&world.first, "Private", &recipient);
 
     git_ok(
         remote.parent().expect("parent"),
@@ -580,16 +572,7 @@ fn the_first_sync_after_adding_a_remote_establishes_tracking() {
     let config = temp.path().join("config");
     let remote = temp.path().join("remote.git");
 
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0));
+    common::v1::drive(&root);
 
     git_ok(
         temp.path(),
@@ -639,16 +622,7 @@ fn a_repository_with_no_remote_is_not_an_error() {
     let temp = tempfile::tempdir().expect("temp");
     let root = temp.path().join("repo");
     let config = temp.path().join("config");
-    let init = Command::new(env!("CARGO_BIN_EXE_fjord"))
-        .args(["init", &root.to_string_lossy()])
-        .env("NO_COLOR", "1")
-        .env("GIT_AUTHOR_NAME", "Fjord Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Fjord Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
-        .expect("init");
-    assert_eq!(init.status.code(), Some(0));
+    common::v1::drive(&root);
 
     std::fs::write(root.join("Public/notes.md"), "# Notes\n").expect("write");
     let synced = fjord_in(&root, &config, &["sync"]);
@@ -673,9 +647,263 @@ fn a_newer_repository_is_never_synced() {
     let world = world();
     let manifest = world.first.join("fjord.json");
     let contents = std::fs::read_to_string(&manifest).expect("read");
-    std::fs::write(&manifest, contents.replace("\"fjord\": 1", "\"fjord\": 2")).expect("write");
+    std::fs::write(&manifest, contents.replace("\"fjord\": 1", "\"fjord\": 3")).expect("write");
 
     let synced = world.first(&["sync"]);
     assert_eq!(code(&synced), 2);
-    assert!(err(&synced).contains("version 2"), "{}", err(&synced));
+    assert!(err(&synced).contains("version 3"), "{}", err(&synced));
+}
+
+// --- A merge is never half done (invariant 5) ------------------------------
+
+fn head(root: &Path) -> String {
+    out(&git(root, &["rev-parse", "HEAD"])).trim().to_string()
+}
+
+fn merging(root: &Path) -> bool {
+    root.join(".git/MERGE_HEAD").exists()
+}
+
+/// A merge somebody left unfinished: a commit made now would record this side of the conflict and drop the other.
+#[test]
+fn a_merge_left_in_progress_is_never_committed() {
+    let world = world();
+    world.write_document(&world.first, "Private/notes.md", "# Notes\n\nbase\n");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+    world.write_document(&world.first, "Private/notes.md", "# Notes\n\nfirst\n");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    world.write_document(&world.second, "Private/notes.md", "# Notes\n\nsecond\n");
+    git_ok(&world.second, &["add", "-A"]);
+    git_ok(&world.second, &["commit", "-m", "Edit by hand"]);
+    git_ok(&world.second, &["fetch", "--quiet"]);
+    assert!(!git(&world.second, &["merge", "origin/main"])
+        .status
+        .success());
+    let before = head(&world.second);
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 2, "{}{}", out(&synced), err(&synced));
+    assert!(
+        err(&synced).contains("git merge --abort"),
+        "{}",
+        err(&synced)
+    );
+    assert!(merging(&world.second), "the merge was ended");
+    assert_eq!(head(&world.second), before, "something was committed");
+    let unmerged = out(&git(
+        &world.second,
+        &["diff", "--name-only", "--diff-filter=U"],
+    ));
+    assert_eq!(unmerged.trim(), "Private/notes.md.age");
+}
+
+/// A resolution that fails part of the way is taken back whole, so no later sync can commit what it left.
+#[test]
+fn a_resolution_that_fails_is_undone() {
+    let world = world();
+    let recipient = std::fs::read_to_string(world.first.join("Private/recipients.txt"))
+        .expect("recipients")
+        .lines()
+        .find(|line| line.starts_with("age1"))
+        .expect("a recipient")
+        .to_string();
+    common::v1::add_vault(&world.first, "Secret", true, false, &[&recipient]);
+    git_ok(&world.first, &["add", "-A"]);
+    git_ok(&world.first, &["commit", "-qm", "Add vault Secret"]);
+    std::fs::write(world.first.join("Public/a.md"), "base\n").expect("write");
+    world.write_document(&world.first, "Secret/z.md", "one\ntwo\nthree\nfour\n");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+
+    // Theirs leaves recipients that nothing can be encrypted to.
+    std::fs::write(world.first.join("Public/a.md"), "theirs\n").expect("write");
+    world.write_document(&world.first, "Secret/z.md", "ONE\ntwo\nthree\nfour\n");
+    let recipients = world.first.join("Secret/recipients.txt");
+    let mut text = std::fs::read_to_string(&recipients).expect("read");
+    text.push_str("not-a-key\n");
+    std::fs::write(&recipients, text).expect("write");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+
+    // Ours conflicts in both: the first is kept both ways, then the second cannot be written.
+    std::fs::write(world.second.join("Public/a.md"), "ours\n").expect("write");
+    world.write_document(&world.second, "Secret/z.md", "one\ntwo\nthree\nFOUR\n");
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 3, "{}{}", out(&synced), err(&synced));
+    assert!(err(&synced).contains("undone"), "{}", err(&synced));
+    assert!(!merging(&world.second), "the merge was left in progress");
+    assert_eq!(out(&git(&world.second, &["status", "--porcelain"])), "");
+    assert_eq!(
+        std::fs::read_to_string(world.second.join("Public/a.md")).expect("read"),
+        "ours\n"
+    );
+    assert_eq!(
+        world.read_document(&world.second, "Secret/z.md"),
+        "one\ntwo\nthree\nFOUR\n"
+    );
+    // Nothing was pushed.
+    assert_eq!(
+        out(&git(
+            &world.second,
+            &["rev-list", "--count", "origin/main..HEAD"]
+        ))
+        .trim(),
+        "1"
+    );
+}
+
+/// A file git takes for binary (a NUL byte) is kept both ways, though it reads as UTF-8.
+#[test]
+fn a_file_with_nul_bytes_is_kept_both_ways() {
+    let world = world();
+    std::fs::write(world.first.join("Public/data.txt"), "base\0\n").expect("write");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+    std::fs::write(world.first.join("Public/data.txt"), "first\0\n").expect("write");
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    std::fs::write(world.second.join("Public/data.txt"), "second\0\n").expect("write");
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 1, "{}{}", out(&synced), err(&synced));
+    let mut kept: Vec<String> = std::fs::read_dir(world.second.join("Public"))
+        .expect("read")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .map(|path| std::fs::read_to_string(path).expect("read"))
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["first\0\n", "second\0\n"]);
+}
+
+// --- Documents named by id (§7.2) ------------------------------------------
+
+/// A vault whose files are named by their ids, holding one document, in both clones. Returns the payload's path.
+fn id_vault(world: &World) -> String {
+    let recipient = std::fs::read_to_string(world.first.join("Private/recipients.txt"))
+        .expect("recipients")
+        .lines()
+        .find(|line| line.starts_with("age1"))
+        .expect("a recipient")
+        .to_string();
+    common::v1::add_vault(&world.first, "Hidden", true, true, &[&recipient]);
+    git_ok(&world.first, &["add", "-A"]);
+    git_ok(&world.first, &["commit", "-qm", "Add vault Hidden"]);
+    let made = world.first(&["new", "Hidden/plan", "--no-edit"]);
+    assert_eq!(code(&made), 0, "{}", err(&made));
+    edit_in_checkout(world, &world.first, |text| {
+        format!("{text}\nfirst line\nsecond line\nthird line\n")
+    });
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    assert_eq!(code(&world.second(&["sync"])), 0);
+    let payloads = payloads(&world.second);
+    assert_eq!(payloads.len(), 1);
+    payloads[0].clone()
+}
+
+/// Change `Hidden/plan.md` through a checkout, which wraps and unwraps its container.
+fn edit_in_checkout(world: &World, root: &Path, change: impl Fn(&str) -> String) {
+    let out_ = fjord_in(root, &world.config, &["decrypt", "Hidden"]);
+    assert_eq!(code(&out_), 0, "{}", err(&out_));
+    let plain = root.join("Hidden/plan.md");
+    let text = std::fs::read_to_string(&plain).expect("read");
+    std::fs::write(&plain, change(&text)).expect("write");
+    let back = fjord_in(root, &world.config, &["encrypt", "Hidden"]);
+    assert_eq!(code(&back), 0, "{}", err(&back));
+}
+
+fn payloads(root: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(root.join("Hidden"))
+        .expect("read")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
+        .filter(|name| name.ends_with(".age"))
+        .map(|name| format!("Hidden/{name}"))
+        .collect();
+    found.sort();
+    found
+}
+
+fn decrypted(world: &World, root: &Path, payload: &str) -> String {
+    let output = fjord_in(root, &world.config, &["decrypt", payload]);
+    assert_eq!(code(&output), 0, "{}", err(&output));
+    out(&output)
+}
+
+#[test]
+fn divergent_edits_to_an_id_named_document_are_merged() {
+    let world = world();
+    let payload = id_vault(&world);
+    edit_in_checkout(&world, &world.first, |text| {
+        text.replace("first line", "first line, edited here")
+    });
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    edit_in_checkout(&world, &world.second, |text| {
+        text.replace("third line", "third line, edited there")
+    });
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 0, "{}{}", out(&synced), err(&synced));
+    assert_eq!(payloads(&world.second), std::slice::from_ref(&payload));
+    let merged = decrypted(&world, &world.second, &payload);
+    assert!(
+        merged.contains("first line, edited here\nsecond line\nthird line, edited there\n"),
+        "{merged}"
+    );
+    // Still inside its container, under its own name.
+    let out_ = fjord_in(&world.second, &world.config, &["decrypt", "Hidden"]);
+    assert_eq!(code(&out_), 0, "{}", err(&out_));
+    assert!(world.second.join("Hidden/plan.md").is_file());
+    assert_eq!(
+        code(&fjord_in(
+            &world.second,
+            &world.config,
+            &["encrypt", "Hidden"]
+        )),
+        0
+    );
+}
+
+#[test]
+fn an_id_named_document_that_cannot_be_merged_is_kept_both_ways() {
+    let world = world();
+    let payload = id_vault(&world);
+    edit_in_checkout(&world, &world.first, |text| {
+        text.replace("second line", "theirs")
+    });
+    assert_eq!(code(&world.first(&["sync"])), 0);
+    edit_in_checkout(&world, &world.second, |text| {
+        text.replace("second line", "ours")
+    });
+
+    let synced = world.second(&["sync"]);
+    assert_eq!(code(&synced), 1, "{}{}", out(&synced), err(&synced));
+    let both = payloads(&world.second);
+    assert_eq!(both.len(), 2, "{both:?}");
+    let other = both
+        .iter()
+        .find(|path| **path != payload)
+        .expect("the copy");
+    assert!(decrypted(&world, &world.second, &payload).contains("ours"));
+    assert!(decrypted(&world, &world.second, other).contains("theirs"));
+
+    // The copy is a document of its own, named by its new id, and the repository conforms with nothing to say about it.
+    let id = other
+        .trim_start_matches("Hidden/")
+        .trim_end_matches(".age")
+        .to_string();
+    assert!(decrypted(&world, &world.second, other).contains(&format!("id: {id}\n")));
+    let verified = world.second(&["verify", "--strict"]);
+    assert_eq!(code(&verified), 0, "{}", out(&verified));
+    let checked_out = fjord_in(&world.second, &world.config, &["decrypt", "Hidden"]);
+    assert_eq!(code(&checked_out), 0, "{}", err(&checked_out));
+    assert!(world
+        .second
+        .join(format!("Hidden/plan.conflict-{}.md", &id[id.len() - 8..]))
+        .is_file());
 }

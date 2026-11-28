@@ -1,0 +1,24 @@
+# Text is stored with one line ending, so a file does not look modified on Windows and macOS.
+*                  text=auto eol=lf
+
+# Markdown gets heading-aware hunk headers in diffs.
+*.md               text diff=markdown
+
+# The manifest is text.
+fjord.json         text
+
+# Encrypted payloads are opaque. Without this, git tries to diff and merge
+# ciphertext, which produces unreadable conflicts and useless patches. Fjord
+# merges by decrypting, merging the plaintext and encrypting again: git must
+# never try.
+*.age              binary -diff -merge
+
+# Common binary document types.
+*.pdf              binary
+*.xlsx             binary
+*.docx             binary
+*.pptx             binary
+*.png              binary
+*.jpg              binary
+*.jpeg             binary
+*.webp             binary

@@ -18,7 +18,7 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
     let root = find_root(global.repo.as_deref())?;
 
     let report =
-        verify::verify(&root, &Options::default()).context("could not check the repository")?;
+        crate::cmd::check(&root, &Options::default()).context("could not check the repository")?;
 
     let repository = Git::new(&root);
     let git = if repository.is_repository() {
@@ -62,13 +62,29 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
         };
         println!("  {:<12}{}", vault.path, style.dim(&summary));
     }
+    if let Some(repository) = &report.repository {
+        let mut summary = match repository.encrypted {
+            // Nothing was decrypted, so no count of Docs: as for an encrypted vault.
+            Some(true) => format!("encrypted · {}", plural(repository.files, "file", "files")),
+            Some(false) => format!(
+                "plaintext · {} · {}",
+                plural(repository.docs, "doc", "docs"),
+                plural(repository.files, "file", "files")
+            ),
+            None => "encryption unreadable".to_string(),
+        };
+        if let Some(content) = &repository.content {
+            summary.push_str(&format!(" · content in {content}"));
+        }
+        println!("  {:<12}{}", "repository", style.dim(&summary));
+    }
     for record in &checked_out {
         println!(
             "  {} {} is checked out: {} decrypted in place. `fjord encrypt {}` checks it back in.",
             style.warning("!"),
-            record.vault,
+            record.label(),
             plural(record.entries.len(), "document", "documents"),
-            record.vault
+            record.argument()
         );
     }
 
@@ -150,8 +166,9 @@ pub fn run(global: &GlobalArgs) -> Result<ExitCode> {
     if report.read_only {
         println!();
         println!(
-            "  {} made by a newer version of Fjord: readable, not writable",
-            style.warning("read-only:")
+            "  {} {} Readable, not writable.",
+            style.warning("read-only:"),
+            crate::cmd::read_only_reason(report.version)
         );
     }
 
@@ -185,6 +202,16 @@ fn render_json(
         })
         .collect();
 
+    let repository = report.repository.as_ref().map(|repository| {
+        serde_json::json!({
+            "encrypted": repository.encrypted,
+            "fileNaming": repository.file_naming,
+            "content": repository.content,
+            "docs": repository.docs,
+            "files": repository.files,
+        })
+    });
+
     let git = match git {
         Some(git) => serde_json::json!({
             "branch": git.branch,
@@ -201,7 +228,8 @@ fn render_json(
         "readOnly": report.read_only,
         "counts": { "errors": report.errors(), "warnings": report.warnings() },
         "vaults": vaults,
-        "checkedOut": checked_out.iter().map(|record| record.vault.clone()).collect::<Vec<_>>(),
+        "repository": repository,
+        "checkedOut": checked_out.iter().map(|record| record.argument()).collect::<Vec<_>>(),
         "git": git,
     });
     serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_string())

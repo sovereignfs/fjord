@@ -15,9 +15,11 @@
 //! worse than saying plainly which one it is.
 
 use crate::cli::{ExitCode, GlobalArgs, GrepArgs};
-use crate::cmd::{find_root, read_document, usage, DocumentRead, Style};
+use crate::cmd::{find_root, open_repository, read_document, usage, DocumentRead, Style};
 use anyhow::{Context, Result};
-use fjord_core::vault;
+use fjord_core::store::Layout;
+use fjord_core::vault::{self, Content};
+use std::path::{Path, PathBuf};
 
 /// One matching line.
 #[derive(Debug)]
@@ -25,6 +27,50 @@ struct Match {
     path: String,
     line: usize,
     text: String,
+}
+
+/// What is searched: each vault of a version 1 repository, or a version 2 repository as a whole.
+struct Source {
+    /// How it is named when none of it can be searched.
+    name: String,
+    /// What goes before a file's path to make it the repository's.
+    prefix: String,
+    /// The directory the files' paths are relative to.
+    base: PathBuf,
+    layout: Layout,
+    contents: Vec<Content>,
+    whole_repository: bool,
+}
+
+fn sources(root: &Path) -> Result<Vec<Source>> {
+    if let Some(repository) = open_repository(root)? {
+        return Ok(vec![Source {
+            name: "the repository".to_string(),
+            prefix: String::new(),
+            base: root.to_path_buf(),
+            layout: repository.layout().clone(),
+            contents: repository
+                .contents()
+                .context("could not read the repository")?,
+            whole_repository: true,
+        }]);
+    }
+    vault::discover(root)
+        .context("could not read the repository's vaults")?
+        .into_iter()
+        .map(|vault| {
+            Ok(Source {
+                name: vault.directory.clone(),
+                prefix: format!("{}/", vault.directory),
+                base: vault.path.clone(),
+                layout: Layout::of_vault(&vault),
+                contents: vault
+                    .contents()
+                    .with_context(|| format!("could not read the {} vault", vault.directory))?,
+                whole_repository: false,
+            })
+        })
+        .collect()
 }
 
 pub fn run(args: &GrepArgs, global: &GlobalArgs) -> Result<ExitCode> {
@@ -53,18 +99,14 @@ pub fn run(args: &GrepArgs, global: &GlobalArgs) -> Result<ExitCode> {
     let mut skipped = Vec::new();
     let mut searched = 0usize;
 
-    for vault in vault::discover(&root).context("could not read the repository's vaults")? {
-        if vault.is_encrypted() && identities.is_none() {
-            skipped.push(vault.directory.clone());
+    for source in sources(&root)? {
+        if source.layout.is_encrypted() && identities.is_none() {
+            skipped.push(source.name);
             continue;
         }
 
-        let contents = vault
-            .contents()
-            .with_context(|| format!("could not read the {} vault", vault.directory))?;
-
-        for content in contents {
-            let stored_path = format!("{}/{}", vault.directory, content.logical);
+        for content in source.contents {
+            let stored_path = format!("{}{}", source.prefix, content.logical);
             if !scope.is_empty()
                 && stored_path != scope
                 && !stored_path.starts_with(&format!("{scope}/"))
@@ -72,8 +114,15 @@ pub fn run(args: &GrepArgs, global: &GlobalArgs) -> Result<ExitCode> {
                 continue;
             }
 
-            let on_disk = vault.path.join(&content.relative);
-            let (name, bytes) = match read_document(&vault, &on_disk, identities.as_ref()) {
+            // In an encrypted repository a file that is not a payload is one in the clear: it is no document, and is
+            // `verify`'s to report. (In a version 1 vault it is tried, and listed as one that could not be read.)
+            if source.whole_repository && source.layout.is_encrypted() && !content.is_payload {
+                skipped.push(format!("{stored_path} (in the clear: E201)"));
+                continue;
+            }
+
+            let on_disk = source.base.join(&content.relative);
+            let (name, bytes) = match read_document(&source.layout, &on_disk, identities.as_ref()) {
                 DocumentRead::Text { name, bytes } => (name, bytes),
                 DocumentRead::NeedsIdentity => {
                     skipped.push(stored_path);
@@ -99,7 +148,7 @@ pub fn run(args: &GrepArgs, global: &GlobalArgs) -> Result<ExitCode> {
             };
 
             // Binary files have no lines to show. Skipping them silently is
-            // what `grep` does without `-a`, and a vault legitimately holds
+            // what `grep` does without `-a`, and a repository legitimately holds
             // PDFs and spreadsheets.
             let text = match std::str::from_utf8(&bytes) {
                 Ok(text) => text,

@@ -1,0 +1,3 @@
+  ✓ fjord.json          format version 2 · journal · encrypted · 2 files
+
+  0 errors, 0 warnings

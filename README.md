@@ -11,6 +11,13 @@ This repository holds the specification, the reference implementation, and the
 clients and integrations built on it, so that a change to the format and the
 code that implements it is one commit.
 
+The specification is at **version 2**, where a repository is encrypted as a whole
+to one key, or not at all. Version 1 (repositories of vaults) is kept in the
+specification's appendix, and `fjord verify` checks both. The command-line tool
+now works in version 2 repositories, but `fjord init` and the web client still
+make version 1, and `fjord migrate` is not built yet.
+The move is planned in [workstream 0004](docs/workstreams/0004-one-repository-one-key.md).
+
 ## What is here
 
 | Component | What it is | Status | Install |
@@ -56,7 +63,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Rust 1.89 or newer. [`CLAUDE.md`](CLAUDE.md) is the build brief: the
+Rust 1.89 or newer. [`AGENTS.md`](AGENTS.md) is the build brief: the
 invariants nothing may break, the architecture, and what a new component owes
 the rest. [`ROADMAP.md`](ROADMAP.md) records what is done and what is not, and [`docs/`](docs/) holds the specification, the detail of every task and the security reviews.
 [`RELEASING.md`](RELEASING.md) explains how each component is released.
@@ -65,7 +72,7 @@ the rest. [`ROADMAP.md`](ROADMAP.md) records what is done and what is not, and [
 
 Work goes through pull requests: a short-lived branch from `main`, a draft PR,
 rebase and merge. [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rules and
-[`CLAUDE.md`](CLAUDE.md) the version for agents.
+[`AGENTS.md`](AGENTS.md) the version for agents.
 
 ## Licence
 

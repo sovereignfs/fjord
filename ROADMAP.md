@@ -19,8 +19,9 @@ components (task IDs are only unique within one), and this list says which comes
 | 1 | Review and accept RFC 0001, repository kinds | The format, Fjord Web | [RFC 0001](docs/rfcs/0001-repository-kinds.md) · [Research 0001](docs/research/0001-ssg-kind.md) | ✅ Accepted and implemented, 2026-11-03 |
 | 2 | Repository kinds: the format change (P9–P12), then kinds, Journal, SSG and previews in the web client | The format, `fjord-core`, the CLI, `fjord-wasm`, Fjord Web | [Workstream 0001](docs/workstreams/0001-repository-kinds.md) · [Web phase 3](clients/web/ROADMAP.md#phase-3--repository-kinds) | ✅ Done |
 | 3 | A media library for sites (RFC 0004) | The format (§1.1, a sentence), `fjord-core`, `fjord-wasm`, `fjord-editor`, Fjord Web | [RFC 0004](docs/rfcs/0004-site-media-library.md) · [Web 3j](clients/web/ROADMAP.md#3j--media-library) | ✅ Done, 2026-11-08 (3j.4 tested in the editor package only) |
-| 4 | Collaborative editing | Fjord Web | [Web phase 4](clients/web/ROADMAP.md#phase-4--collaborative-editing) | 📋 Outline |
-| 5 | Fjord Mobile, `fjord-mcp` | Their own | [Mobile](clients/mobile/ROADMAP.md) · [MCP](clients/mcp/ROADMAP.md) | 📋 Design only |
+| 4 | One repository, one key (RFC 0005): no vaults, format version 2, one age key per person under the suite's encryption, the server's stores encrypted | The format, `fjord-core`, the CLI, `fjord-wasm`, Fjord Web | [RFC 0005](docs/rfcs/0005-repository-encryption-on-the-suite-model.md) · [Workstream 0004](docs/workstreams/0004-one-repository-one-key.md) · [Web phase 5](clients/web/ROADMAP.md#phase-5--one-repository-one-key) | ⏳ Leg 1: P21–P23 done (version 2 read, written and migrated to in `fjord-core`) |
+| 5 | Collaborative editing | Fjord Web | [Web phase 4](clients/web/ROADMAP.md#phase-4--collaborative-editing) | 📋 Outline |
+| 6 | Fjord Mobile, `fjord-mcp` | Their own | [Mobile](clients/mobile/ROADMAP.md) · [MCP](clients/mcp/ROADMAP.md) | 📋 Design only |
 
 A cross-component change is planned as a workstream ([`docs/workstreams/`](docs/workstreams/)), which orders tasks from
 several tables into legs.
@@ -29,7 +30,7 @@ several tables into legs.
 
 | Component | What | State | Plan |
 | --- | --- | --- | --- |
-| The format | The repository format, CC0 | ✅ Draft 1 | [`docs/specs/Fjord.spec.md`](docs/specs/Fjord.spec.md) |
+| The format | The repository format, CC0 | ✅ Draft 2 (the CLI works in it; `init` and the web write version 1 until RFC 0005's work is done) | [`docs/specs/Fjord.spec.md`](docs/specs/Fjord.spec.md) |
 | `fjord-core`, `fjord-cli` | The format as a library, and the CLI | ✅ M0 to M7 done, 0.5.0 released | [Milestones](#fjord-core-and-fjord-cli) |
 | `fjord-wasm` | `fjord-core`'s pure subset for WebAssembly | ✅ Built into the web client | [Web prerequisites](docs/epics/web-prerequisites.md) |
 | Fjord Web | The hosted web client | ✅ Phases 1 and 2 built · ✅ phase 3, repository kinds, built (3d.2 an outline) · phase 4 an outline | [`clients/web/ROADMAP.md`](clients/web/ROADMAP.md) |

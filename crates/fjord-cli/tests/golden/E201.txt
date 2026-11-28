@@ -3,7 +3,7 @@
   ✓ Public              plaintext · 0 docs · 0 files
 
     Private/notes.md
-      E201  plaintext file in an encrypted vault
+      E201  plaintext file where files must be encrypted
             not an encrypted payload; decrypted content must live outside the repository
 
   1 error, 0 warnings

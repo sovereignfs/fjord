@@ -8,6 +8,12 @@
 //! — invariant 7 — and it renders nothing: the caller decides how to print
 //! a [`Diagnostic`].
 //!
+//! # Two format versions
+//!
+//! A repository declaring version 2 is checked as one repository: its `fjord.json` and every file (spec §2–§12). Anything
+//! else is checked as version 1, a repository of vaults (spec Appendix A), including one declaring a version newer than this
+//! build reads, which is also reported as [`Code::UnsupportedVersion`].
+//!
 //! # What this milestone covers
 //!
 //! Every diagnostic except [`Code::CorruptPayload`] and
@@ -32,14 +38,15 @@
 
 use crate::diagnostics::{Code, Diagnostic, Severity};
 use crate::doc;
-use crate::listing::{self, FileKind, ListedFile, VaultSettings};
+use crate::listing::{self, FileKind, ListedFile, RepositorySettings, VaultSettings};
 use crate::manifest::{
-    self, EncryptionField, Kind, KindField, Manifest, RecipientKind, SettingsField, Vaults,
+    self, ContentField, EncryptionField, Kind, KindField, Manifest, RecipientKind, SettingsField,
+    Vaults,
 };
 use crate::scalar;
 use crate::{
-    FORMAT_VERSION, LARGE_FILE_WARN_BYTES, LONG_PATH_WARN_BYTES, REPOSITORY_MANIFEST,
-    RESERVED_DIRECTORY, VAULT_MANIFEST,
+    FORMAT_VERSION, LARGE_FILE_WARN_BYTES, LONG_PATH_WARN_BYTES, NEWEST_READABLE_VERSION,
+    REPOSITORY_MANIFEST, RESERVED_DIRECTORY, VAULT_MANIFEST,
 };
 use indexmap::IndexMap;
 use std::fs;
@@ -59,7 +66,8 @@ pub enum Error {
 /// What to check.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// Check only this vault, named by its directory or its `name` field.
+    /// Check only this vault, named by its directory or its `name` field. Version 1 only: a version 2 repository has no
+    /// vaults, and is always checked whole.
     pub vault: Option<String>,
 }
 
@@ -67,11 +75,14 @@ pub struct Options {
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
+    /// The vaults of a version 1 repository; none for version 2.
     pub vaults: Vec<VaultSummary>,
+    /// What a version 2 repository holds; `None` for version 1.
+    pub repository: Option<RepositorySummary>,
     /// The declared format version, if `fjord.json` carried an integer one.
     pub version: Option<i64>,
-    /// Set when the repository declares a version this build does not
-    /// implement. Writing to it is forbidden. Spec §10.1, invariant 4.
+    /// Set when this build may not write to the repository: it declares a version newer than the one this build
+    /// writes ([`FORMAT_VERSION`]), whether or not it can read it. Spec §10.1, invariant 4.
     pub read_only: bool,
     /// The repository's kind as `fjord.json` declares it, known or not, or `None` when it declares
     /// none, or one that is not a string, which reads as a drive. Spec §3.1.
@@ -110,6 +121,21 @@ impl Report {
     fn push(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
     }
+}
+
+/// What a version 2 repository holds, for the summary line `fjord verify` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySummary {
+    /// `None` when `encryption` does not say (it is neither an object nor `null`).
+    pub encrypted: Option<bool>,
+    /// `encryption.fileNaming` as written; `None` for a plaintext repository.
+    pub file_naming: Option<String>,
+    /// `content` as written, when it is a string.
+    pub content: Option<String>,
+    /// Files carrying a valid frontmatter `id`. Spec §8. Zero in an encrypted repository: nothing is decrypted.
+    pub docs: usize,
+    /// Every other content file, and the payloads of an encrypted repository.
+    pub files: usize,
 }
 
 /// What one vault holds, for the summary line `fjord verify` prints.
@@ -168,11 +194,17 @@ pub fn verify(root: &Path, options: &Options) -> Result<Report, Error> {
         }
     };
 
-    check_repository_manifest(&manifest, &mut report);
+    let current = manifest.version() == Some(i64::from(NEWEST_READABLE_VERSION));
+    check_repository_manifest(&manifest, current, &mut report);
     check_merge_guard(&root, &mut report)?;
 
     let walk = walk_repository(&root)?;
     check_names(&root, &walk, &mut report);
+
+    if current {
+        check_repository(&root, &manifest, &walk, &mut report)?;
+        return Ok(report);
+    }
 
     let vaults = vaults_on_disk(&root, &walk, &mut report);
     reconcile_manifest(&root, &manifest, &vaults, &mut report);
@@ -196,18 +228,19 @@ pub fn verify(root: &Path, options: &Options) -> Result<Report, Error> {
 
 // --- fjord.json ----------------------------------------------------------
 
-fn check_repository_manifest(manifest: &Manifest, report: &mut Report) {
+/// The rules of `fjord.json` that hold in both versions, and the required fields and field types of the version declared.
+fn check_repository_manifest(manifest: &Manifest, current: bool, report: &mut Report) {
     report.version = manifest.version();
     if let KindField::Declared(kind) = manifest.kind() {
         report.kind = Some(kind.as_str().to_string());
     }
 
     if let Some(version) = manifest.version() {
-        if version > i64::from(FORMAT_VERSION) {
-            report.read_only = true;
+        report.read_only = version > i64::from(FORMAT_VERSION);
+        if version > i64::from(NEWEST_READABLE_VERSION) {
             report.push(
                 Diagnostic::at(Code::UnsupportedVersion, REPOSITORY_MANIFEST).with_detail(format!(
-                    "repository declares version {version}; this build implements {FORMAT_VERSION}"
+                    "repository declares version {version}; this build reads up to {NEWEST_READABLE_VERSION}"
                 )),
             );
         }
@@ -218,7 +251,12 @@ fn check_repository_manifest(manifest: &Manifest, report: &mut Report) {
         );
     }
 
-    for required in manifest::REPOSITORY_REQUIRED {
+    let required_fields = if current {
+        manifest::REPOSITORY_V2_REQUIRED
+    } else {
+        manifest::REPOSITORY_REQUIRED
+    };
+    for required in required_fields {
         if !manifest.has(required) {
             report.push(
                 Diagnostic::at(Code::RequiredFieldMissing, REPOSITORY_MANIFEST)
@@ -236,7 +274,7 @@ fn check_repository_manifest(manifest: &Manifest, report: &mut Report) {
     );
     check_string_field(manifest, manifest::field::NAME, REPOSITORY_MANIFEST, report);
 
-    if matches!(manifest.vaults(), Vaults::NotAnArray) {
+    if !current && matches!(manifest.vaults(), Vaults::NotAnArray) {
         report.push(
             Diagnostic::at(Code::InvalidFieldValue, REPOSITORY_MANIFEST)
                 .with_detail("vaults must be an array"),
@@ -268,6 +306,295 @@ fn check_repository_manifest(manifest: &Manifest, report: &mut Report) {
         SettingsField::Absent | SettingsField::Object(_) => {}
     }
 }
+
+// --- A version 2 repository ----------------------------------------------
+
+/// Everything of a version 2 repository beyond `fjord.json`'s common fields: its encryption and content, the kind's rule,
+/// the guard, and every file.
+fn check_repository(
+    root: &Path,
+    manifest: &Manifest,
+    walk: &Walk,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let settings = RepositorySettings::from_manifest(manifest);
+    let mut summary = RepositorySummary {
+        encrypted: settings.encrypted,
+        file_naming: None,
+        content: match manifest.content() {
+            ContentField::Path(path) => Some(path.to_string()),
+            ContentField::Absent | ContentField::NotAString => None,
+        },
+        docs: 0,
+        files: 0,
+    };
+
+    match manifest.encryption() {
+        EncryptionField::Absent | EncryptionField::Null => {}
+        EncryptionField::NotAnObject => report.push(Diagnostic::at(
+            Code::EncryptionUnreadable,
+            REPOSITORY_MANIFEST,
+        )),
+        EncryptionField::Object(encryption) => {
+            summary.file_naming =
+                manifest::object_string(encryption, manifest::field::FILE_NAMING).map(String::from);
+            check_encryption(encryption, report);
+            check_plaintext_guard(root, ".gitignore".to_string(), report)?;
+            if manifest.kind().declared() == Kind::Ssg {
+                report.push(
+                    Diagnostic::at(Code::EncryptedSiteVault, REPOSITORY_MANIFEST)
+                        .with_detail("a site is published; its content cannot be encrypted"),
+                );
+            }
+        }
+    }
+
+    check_content(manifest, walk, report);
+    classify_repository(walk, &settings, &mut summary, report)?;
+    report.repository = Some(summary);
+    Ok(())
+}
+
+/// The fields of a version 2 repository's `encryption` object. Spec §3.2.
+pub(crate) fn check_encryption(
+    encryption: &serde_json::Map<String, serde_json::Value>,
+    report: &mut Report,
+) {
+    for required in manifest::REPOSITORY_ENCRYPTION_REQUIRED {
+        if !manifest::object_has(encryption, required) {
+            report.push(
+                Diagnostic::at(Code::RequiredFieldMissing, REPOSITORY_MANIFEST)
+                    .with_detail(format!("encryption.{required}")),
+            );
+        }
+    }
+
+    // A field that is there but wrong, as one finding saying what it has to be.
+    let mut invalid = |detail: String| {
+        report
+            .push(Diagnostic::at(Code::InvalidFieldValue, REPOSITORY_MANIFEST).with_detail(detail));
+    };
+    let text = |key: &str| manifest::object_string(encryption, key);
+
+    if let Some(value) = encryption.get(manifest::field::SUFFIX) {
+        if value.as_str() != Some(manifest::SUFFIX_AGE) {
+            invalid(format!("encryption.suffix must be \".age\", not {value}"));
+        }
+    }
+    if let Some(value) = encryption.get(manifest::field::CONTAINER) {
+        if !matches!(value.as_str(), Some("none" | "tar")) {
+            invalid(format!(
+                "encryption.container must be \"none\" or \"tar\", not {value}"
+            ));
+        }
+    }
+    if let Some(value) = encryption.get(manifest::field::FILE_NAMING) {
+        if !matches!(value.as_str(), Some("plain" | "id")) {
+            invalid(format!(
+                "encryption.fileNaming must be \"plain\" or \"id\", not {value}"
+            ));
+        }
+    }
+    if let Some(value) = encryption.get(manifest::field::ARMOR) {
+        if !value.is_boolean() {
+            invalid("encryption.armor must be a boolean".to_string());
+        }
+    }
+    if let Some(value) = encryption.get(manifest::field::RECIPIENT) {
+        if !value.is_string() {
+            invalid("encryption.recipient must be a string".to_string());
+        }
+    }
+
+    if manifest::object_has(encryption, manifest::field::TOOL)
+        && text(manifest::field::TOOL) != Some(manifest::TOOL_AGE)
+    {
+        report.push(
+            Diagnostic::at(Code::UnsupportedEncryptionTool, REPOSITORY_MANIFEST)
+                .with_detail("only `age` may be used"),
+        );
+    }
+    if text(manifest::field::FILE_NAMING) == Some("id")
+        && text(manifest::field::CONTAINER) == Some("none")
+    {
+        report.push(Diagnostic::at(
+            Code::ContainerRequiredForIdNaming,
+            REPOSITORY_MANIFEST,
+        ));
+    }
+    if let Some(recipient) = text(manifest::field::RECIPIENT) {
+        check_recipient(recipient, report);
+    }
+}
+
+/// The one recipient of a version 2 repository: an age X25519 public key, written as it is. Spec §6.2.
+fn check_recipient(recipient: &str, report: &mut Report) {
+    let kind = if recipient == recipient.trim() {
+        manifest::classify_recipient(recipient)
+    } else {
+        None
+    };
+    let (code, detail) = match kind {
+        Some(RecipientKind::X25519) => return,
+        Some(RecipientKind::Passphrase) => (
+            Code::PassphraseRecipient,
+            "encryption.recipient names a passphrase",
+        ),
+        Some(RecipientKind::Ssh) => (
+            Code::MalformedRecipient,
+            "encryption.recipient is an SSH key; the recipient is an age X25519 key (age1…)",
+        ),
+        Some(RecipientKind::Malformed) | None => (
+            Code::MalformedRecipient,
+            "encryption.recipient is not an age X25519 key (age1…)",
+        ),
+    };
+    report.push(Diagnostic::at(code, REPOSITORY_MANIFEST).with_detail(detail));
+}
+
+/// `content` must name a directory of the repository. Spec §3.3.
+fn check_content(manifest: &Manifest, walk: &Walk, report: &mut Report) {
+    let path = match manifest.content() {
+        ContentField::Absent => return,
+        ContentField::NotAString => {
+            report.push(
+                Diagnostic::at(Code::InvalidFieldValue, REPOSITORY_MANIFEST)
+                    .with_detail("content must be a string"),
+            );
+            return;
+        }
+        ContentField::Path(path) => path,
+    };
+    // Leaving the repository is the path rules' own finding (§5), whatever the path is for.
+    if let Some(code) = crate::path::check_manifest_path(path) {
+        report.push(
+            Diagnostic::at(code, REPOSITORY_MANIFEST).with_detail(format!("content: {path}")),
+        );
+        return;
+    }
+    // A link is not followed, so a directory reached through one is not one of the repository's.
+    let is_directory = walk
+        .entries
+        .iter()
+        .any(|entry| entry.rel == path && entry.is_dir && !entry.is_symlink);
+    if !listing::usable_content(path) || !is_directory {
+        report.push(
+            Diagnostic::at(Code::ContentNotADirectory, REPOSITORY_MANIFEST)
+                .with_detail(format!("content: {path}")),
+        );
+    }
+}
+
+/// Classify every file of a version 2 repository, and check what its encryption and naming imply. Spec §6.5, §7, §8.
+fn classify_repository(
+    walk: &Walk,
+    settings: &RepositorySettings,
+    summary: &mut RepositorySummary,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let mut seen_ids: IndexMap<String, String> = IndexMap::new();
+    for entry in &walk.entries {
+        if entry.is_dir {
+            continue;
+        }
+        let Some(kind) = listing::classify_repository_file(&entry.rel, settings) else {
+            continue;
+        };
+        match kind {
+            FileKind::Payload => {
+                summary.files += 1;
+                if settings.id_naming {
+                    check_id_named(&entry.rel, &settings.suffix, &entry.rel, report);
+                }
+                // A link is never followed; what it points at is checked where it is.
+                if !entry.is_symlink {
+                    check_payload(entry, report)?;
+                }
+            }
+            FileKind::Stray => report.push(
+                Diagnostic::at(Code::PlaintextInEncryptedVault, &entry.rel).with_detail(
+                    "not an encrypted payload; decrypted content must live outside the \
+                     repository",
+                ),
+            ),
+            FileKind::MisplacedPayload => {
+                report.push(Diagnostic::at(
+                    Code::EncryptedFileInPlaintextVault,
+                    &entry.rel,
+                ));
+                summary.files += 1;
+            }
+            FileKind::Other => summary.files += 1,
+            FileKind::Doc if entry.is_symlink => summary.files += 1,
+            FileKind::Doc => count_markdown(
+                entry,
+                &mut seen_ids,
+                &mut summary.docs,
+                &mut summary.files,
+                report,
+            )?,
+        }
+    }
+    Ok(())
+}
+
+/// A payload's header, which needs no identity: whether it is an age file, and written to the one X25519 recipient a
+/// version 2 repository has. Spec §6.
+fn check_payload(entry: &Entry, report: &mut Report) -> Result<(), Error> {
+    let bytes = read(&entry.abs)?;
+    match crate::crypto::recipient_stanzas(&bytes) {
+        None => report.push(
+            Diagnostic::at(Code::CorruptPayload, &entry.rel)
+                .with_detail("not an age file: the header could not be parsed"),
+        ),
+        Some(stanzas) => {
+            let ours = stanzas.iter().filter(|kind| *kind == "X25519").count();
+            // Which key a stanza is for cannot be seen, only what kind it is: with no X25519 stanza, none can be the
+            // repository's.
+            let code = match (ours, stanzas.len()) {
+                (0, _) => Code::PayloadWithoutX25519Recipient,
+                (_, 1) => return Ok(()),
+                _ => Code::PayloadHasOtherRecipients,
+            };
+            let detail = if stanzas.is_empty() {
+                "it names no recipient".to_string()
+            } else {
+                format!("written to: {}", stanzas.join(", "))
+            };
+            report.push(Diagnostic::at(code, &entry.rel).with_detail(detail));
+        }
+    }
+    Ok(())
+}
+
+/// A Markdown file of plaintext content: a Doc if its frontmatter says so, whose `id` is unique across the repository
+/// (§8.2); a file otherwise.
+fn count_markdown(
+    entry: &Entry,
+    seen_ids: &mut IndexMap<String, String>,
+    docs: &mut usize,
+    files: &mut usize,
+    report: &mut Report,
+) -> Result<(), Error> {
+    match check_markdown(entry, report)? {
+        Some(id) => {
+            *docs += 1;
+            match seen_ids.get(&id) {
+                Some(first) => report.push(
+                    Diagnostic::at(Code::DuplicateId, &entry.rel)
+                        .with_detail(format!("{id} is already used by {first}")),
+                ),
+                None => {
+                    seen_ids.insert(id, entry.rel.clone());
+                }
+            }
+        }
+        None => *files += 1,
+    }
+    Ok(())
+}
+
+// --- Version 1 -----------------------------------------------------------
 
 /// The rules of the repository's kind, against the vaults on disk, which are authoritative (§2.1).
 /// Spec §3.1.
@@ -843,7 +1170,7 @@ fn check_vault(
 
             summary.recipients = check_recipients(vault, encryption, &manifest_rel, report)?;
 
-            check_plaintext_guard(vault, report)?;
+            check_plaintext_guard(&vault.abs, format!("{}/.gitignore", vault.rel), report)?;
         }
     }
 
@@ -922,16 +1249,15 @@ fn check_recipients(
     Ok(usable)
 }
 
-/// Whether the vault's `.gitignore` makes committing plaintext impossible.
+/// Whether the `.gitignore` of an encrypted repository (or vault) makes committing plaintext impossible.
 /// Spec §6.5.
 ///
 /// Two lines carry the guarantee: `*` ignores everything, and `!*.age`
 /// re-permits the payloads. The rest of the canonical block re-permits
-/// machinery — desirable, but a vault missing those lines still cannot leak
+/// machinery — desirable, but a guard missing those lines still cannot leak
 /// plaintext, so they are not required here.
-fn check_plaintext_guard(vault: &DiscoveredVault, report: &mut Report) -> Result<(), Error> {
-    let rel = format!("{}/.gitignore", vault.rel);
-    let path = vault.abs.join(".gitignore");
+fn check_plaintext_guard(directory: &Path, rel: String, report: &mut Report) -> Result<(), Error> {
+    let path = directory.join(".gitignore");
     if !path.is_file() {
         report.push(Diagnostic::at(Code::PlaintextGuardMissing, rel).with_detail("file is absent"));
         return Ok(());
@@ -1014,21 +1340,13 @@ fn classify_content(
             }
             FileKind::Other => summary.files += 1,
             // A document and a note are the same format (§8.4): both are Docs if their frontmatter says so.
-            FileKind::Doc => match check_markdown(entry, report)? {
-                Some(id) => {
-                    summary.docs += 1;
-                    match seen_ids.get(&id) {
-                        Some(first) => report.push(
-                            Diagnostic::at(Code::DuplicateId, &entry.rel)
-                                .with_detail(format!("{id} is already used by {first}")),
-                        ),
-                        None => {
-                            seen_ids.insert(id, entry.rel.clone());
-                        }
-                    }
-                }
-                None => summary.files += 1,
-            },
+            FileKind::Doc => count_markdown(
+                entry,
+                seen_ids,
+                &mut summary.docs,
+                &mut summary.files,
+                report,
+            )?,
         }
     }
 
